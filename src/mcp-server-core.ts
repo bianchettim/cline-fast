@@ -1,0 +1,461 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { McpStdioServer } from "./protocol/mcp.js";
+import { runApplyEdits, type ApplyEditsInput } from "./tools/apply-edits.js";
+import { runBatchSearch, type BatchSearchInput } from "./tools/batch-search.js";
+import {
+  runQuickOutline,
+  runReadSlices,
+  type QuickOutlineInput,
+  type ReadSlicesInput,
+} from "./tools/read-slices.js";
+import { runChecks, type RunChecksInput } from "./tools/run-checks.js";
+import { buildToolDefinitions } from "./utils/cline-compat.js";
+import {
+  ALL_TOOLS,
+  normalizeProvidedTools,
+  parseProfileName,
+  parseSchemaCompatMode,
+  parseToolFilter,
+  resolveClineFastConfigSync,
+  type ClineFastProfileName,
+  type ClineFastToolName,
+  type SchemaCompatMode,
+} from "./utils/profile.js";
+
+const SERVER_VERSION = "0.1.0";
+const DEFAULT_PLUGIN_ROOT = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
+);
+
+export const ALL_MCP_TOOLS = ALL_TOOLS;
+export type ClineFastMcpToolName = ClineFastToolName;
+
+export interface ClineFastServerOptions {
+  env?: NodeJS.ProcessEnv;
+  profile?: ClineFastProfileName;
+  schemaCompat?: SchemaCompatMode;
+  maxBytes?: number;
+  processCwd?: () => string;
+  pluginRoot?: string;
+  tools?: readonly ClineFastToolName[] | ReadonlySet<ClineFastToolName>;
+}
+
+type ParsedServerCliArgs =
+  | { ok: true; help: true }
+  | {
+      ok: true;
+      help: false;
+      profile?: ClineFastProfileName;
+      schemaCompat?: SchemaCompatMode;
+      maxBytes?: number;
+      tools?: Set<ClineFastToolName>;
+    }
+  | { ok: false; error: string };
+
+export function parseMcpServerCliArgs(
+  argv: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+): ParsedServerCliArgs {
+  let profile: ClineFastProfileName | undefined;
+  let schemaCompat: SchemaCompatMode | undefined;
+  let maxBytes: number | undefined;
+  let tools: Set<ClineFastToolName> | undefined;
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === "-h" || arg === "--help") {
+      return { ok: true, help: true };
+    }
+    if (arg === "--profile" || arg.startsWith("--profile=")) {
+      const rawValue = arg.startsWith("--profile=")
+        ? arg.slice("--profile=".length)
+        : argv[++i];
+      const parsed = parseProfileName(rawValue);
+      if (!parsed) {
+        return {
+          ok: false,
+          error: `Invalid --profile value ${JSON.stringify(rawValue)} (expected: ollama-64k | standard).`,
+        };
+      }
+      profile = parsed;
+      continue;
+    }
+    if (arg === "--max-bytes" || arg.startsWith("--max-bytes=")) {
+      const rawValue = arg.startsWith("--max-bytes=")
+        ? arg.slice("--max-bytes=".length)
+        : argv[++i];
+      const n = rawValue !== undefined ? Number(rawValue) : NaN;
+      if (!Number.isFinite(n) || n < 1_000 || n > 32_000) {
+        return {
+          ok: false,
+          error: `Invalid --max-bytes value ${JSON.stringify(rawValue)} (expected integer 1000..32000).`,
+        };
+      }
+      maxBytes = Math.trunc(n);
+      continue;
+    }
+    if (arg === "--tools" || arg.startsWith("--tools=")) {
+      let rawTools: string;
+      if (arg.startsWith("--tools=")) {
+        rawTools = arg.slice("--tools=".length);
+      } else {
+        const next = argv[i + 1];
+        if (next === undefined || next.startsWith("-")) {
+          return {
+            ok: false,
+            error: `Missing value after --tools. Valid tools: ${ALL_TOOLS.join(", ")}.`,
+          };
+        }
+        rawTools = next;
+        i++;
+      }
+      try {
+        tools = parseToolFilter(rawTools, "--tools");
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+      continue;
+    }
+    if (arg === "--schema-compat" || arg.startsWith("--schema-compat=")) {
+      const rawValue = arg.startsWith("--schema-compat=")
+        ? arg.slice("--schema-compat=".length)
+        : argv[++i];
+      const parsed = parseSchemaCompatMode(rawValue);
+      if (!parsed) {
+        return {
+          ok: false,
+          error: `Invalid --schema-compat value ${JSON.stringify(rawValue)} (expected: standard | minimal).`,
+        };
+      }
+      schemaCompat = parsed;
+      continue;
+    }
+    return {
+      ok: false,
+      error: `Unknown argument ${JSON.stringify(arg)}. Run with --help for usage.`,
+    };
+  }
+
+  if (tools === undefined) {
+    const envTools = env.CLINE_FAST_TOOLS?.trim();
+    if (envTools) {
+      try {
+        tools = parseToolFilter(envTools, "CLINE_FAST_TOOLS");
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }
+  }
+
+  return { ok: true, help: false, profile, schemaCompat, maxBytes, tools };
+}
+
+export function printMcpServerHelp(): void {
+  process.stdout.write(
+    [
+      "cline-fast MCP stdio server",
+      "",
+      "Usage:",
+      "  cline-fast-mcp [--profile <ollama-64k|standard>] [--tools <list>] [--schema-compat <standard|minimal>] [--max-bytes <N>]",
+      "  cline-fast-mcp --cli <search|outline|slice|edit|check> [args...]",
+      "",
+      "Options:",
+      "  --profile <name>               Preset profile (ollama-64k | standard; env: CLINE_FAST_PROFILE)",
+      `  --tools <list>                 Comma-separated subset (${ALL_TOOLS.join(", ")}; env: CLINE_FAST_TOOLS)`,
+      "  --schema-compat <mode>         Schema subset (standard | minimal; env: CLINE_FAST_SCHEMA_COMPAT)",
+      "  --max-bytes <N>                Inline UTF-8 output ceiling (1000..32000; env: CLINE_FAST_MAX_BYTES)",
+      "  -h, --help                     Show this help message",
+      "",
+    ].join("\n"),
+  );
+}
+
+function canonicalizeDir(dirPath: string): string {
+  const resolved = path.resolve(dirPath);
+  try {
+    return typeof fs.realpathSync.native === "function"
+      ? fs.realpathSync.native(resolved)
+      : fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function isSameOrSubdir(candidate: string, root: string): boolean {
+  const caseInsensitive =
+    process.platform === "win32" || process.platform === "darwin";
+  const normCandidate = caseInsensitive ? candidate.toLowerCase() : candidate;
+  const normRoot = caseInsensitive ? root.toLowerCase() : root;
+  const rel = path.relative(normRoot, normCandidate);
+  return (
+    rel === "" ||
+    (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))
+  );
+}
+
+function isInstalledPluginPath(dirPath: string): boolean {
+  const posix = dirPath.replace(/\\/g, "/");
+  return /(?:^|\/)(?:\.cline\/plugins|\.agents\/plugins|Documents\/Cline\/Plugins)\/[^/]+(?:\/|$)/i.test(
+    posix,
+  );
+}
+
+function isSameDir(a: string, b: string): boolean {
+  const caseInsensitive =
+    process.platform === "win32" || process.platform === "darwin";
+  return caseInsensitive ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+function detectNonWorkspaceCwd(
+  env: NodeJS.ProcessEnv,
+  currentCwd: string,
+): { dir: string; place: string } | null {
+  const canonCwd = canonicalizeDir(currentCwd);
+  if (path.parse(canonCwd).root === canonCwd) {
+    return { dir: canonCwd, place: "the filesystem root" };
+  }
+  const isFullAbsPath = (p: string): boolean =>
+    process.platform === "win32"
+      ? /^(?:[A-Za-z]:[\\/]|\\\\[^\\])/.test(p)
+      : path.isAbsolute(p);
+  const driveHome =
+    process.platform === "win32" &&
+    typeof env.HOMEDRIVE === "string" &&
+    typeof env.HOMEPATH === "string" &&
+    env.HOMEDRIVE.trim() &&
+    env.HOMEPATH.trim()
+      ? `${env.HOMEDRIVE.trim()}${env.HOMEPATH.trim()}`
+      : "";
+  const homes = [env.HOME, env.USERPROFILE, driveHome]
+    .map((h) => (typeof h === "string" ? h.trim() : ""))
+    .filter((h) => h && isFullAbsPath(h));
+  if (homes.length === 0 && env === process.env) {
+    try {
+      const osHome = os.homedir();
+      if (isFullAbsPath(osHome)) homes.push(osHome);
+    } catch {
+      // Ignore
+    }
+  }
+  for (const home of homes) {
+    if (home && isSameDir(canonCwd, canonicalizeDir(home))) {
+      return { dir: canonCwd, place: "the home directory" };
+    }
+  }
+  return null;
+}
+
+function detectPluginInstallCwd(
+  env: NodeJS.ProcessEnv,
+  currentCwd: string,
+  scriptPluginRoot: string,
+): string | null {
+  const canonCwd = canonicalizeDir(currentCwd);
+  for (const envRoot of [env.CLINE_PLUGIN_ROOT, env.PLUGIN_ROOT]) {
+    if (typeof envRoot === "string" && envRoot.trim()) {
+      const canonEnvRoot = canonicalizeDir(envRoot.trim());
+      if (isSameOrSubdir(canonCwd, canonEnvRoot)) {
+        return envRoot.trim();
+      }
+    }
+  }
+  const canonScriptRoot = canonicalizeDir(scriptPluginRoot);
+  if (isSameOrSubdir(canonCwd, canonScriptRoot)) {
+    const isRuntimeOnlyInstall =
+      fs.existsSync(path.join(canonScriptRoot, "package.json")) &&
+      !fs.existsSync(path.join(canonScriptRoot, "src", "mcp-server.ts"));
+    if (isInstalledPluginPath(canonScriptRoot) || isRuntimeOnlyInstall) {
+      return scriptPluginRoot;
+    }
+  }
+  return null;
+}
+
+export function createClineFastServer(
+  options: ClineFastServerOptions = {},
+): McpStdioServer {
+  const env = options.env ?? process.env;
+  const getProcessCwd = options.processCwd ?? (() => process.cwd());
+  const scriptPluginRoot = options.pluginRoot ?? DEFAULT_PLUGIN_ROOT;
+
+  const effectiveEnv: NodeJS.ProcessEnv = {
+    ...env,
+    ...(options.profile ? { CLINE_FAST_PROFILE: options.profile } : {}),
+    ...(options.schemaCompat ? { CLINE_FAST_SCHEMA_COMPAT: options.schemaCompat } : {}),
+    ...(options.maxBytes !== undefined ? { CLINE_FAST_MAX_BYTES: String(options.maxBytes) } : {}),
+  };
+
+  const selectedTools =
+    options.tools !== undefined ? normalizeProvidedTools(options.tools) : undefined;
+
+  let defaultCwd: string | undefined;
+
+  const getActiveConfig = () => resolveClineFastConfigSync(defaultCwd, effectiveEnv);
+
+  const resolveToolArgs = <T extends { cwd?: string }>(
+    args: Record<string, unknown>,
+  ): { ok: true; value: T } | { ok: false; error: string } => {
+    if (args.cwd !== undefined && args.cwd !== null && typeof args.cwd !== "string") {
+      return {
+        ok: false,
+        error: `Error: 'cwd' must be a string path (received ${Array.isArray(args.cwd) ? "array" : typeof args.cwd}).`,
+      };
+    }
+    const rawCwd = typeof args.cwd === "string" ? args.cwd.trim() : "";
+    const isHomePath =
+      rawCwd === "~" || rawCwd.startsWith("~/") || rawCwd.startsWith("~\\");
+    if (!rawCwd) {
+      if (defaultCwd) {
+        return {
+          ok: true,
+          value: { ...args, cwd: defaultCwd } as unknown as T,
+        };
+      }
+      const pluginFallbackDir = detectPluginInstallCwd(
+        env,
+        getProcessCwd(),
+        scriptPluginRoot,
+      );
+      if (pluginFallbackDir) {
+        return {
+          ok: false,
+          error: `Error: 'cwd' is required because this host did not report a workspace root via MCP roots/list and the MCP server started inside the plugin directory (${pluginFallbackDir}). Pass the active workspace root explicitly in 'cwd'.`,
+        };
+      }
+      const nonWorkspace = detectNonWorkspaceCwd(env, getProcessCwd());
+      if (nonWorkspace) {
+        return {
+          ok: false,
+          error: `Error: 'cwd' is required because this host did not report a workspace root via MCP roots/list and the MCP server started in ${nonWorkspace.place} (${nonWorkspace.dir}), which is not a workspace. Pass the active workspace root explicitly in 'cwd'.`,
+        };
+      }
+      return {
+        ok: true,
+        value: { ...args, cwd: undefined } as unknown as T,
+      };
+    }
+    if (!path.isAbsolute(rawCwd) && !isHomePath) {
+      if (defaultCwd) {
+        return {
+          ok: true,
+          value: { ...args, cwd: path.resolve(defaultCwd, rawCwd) } as unknown as T,
+        };
+      }
+      const pluginFallbackDir = detectPluginInstallCwd(
+        env,
+        getProcessCwd(),
+        scriptPluginRoot,
+      );
+      if (pluginFallbackDir) {
+        return {
+          ok: false,
+          error: `Error: 'cwd' must be an absolute workspace path because this host did not report a workspace root via MCP roots/list and the MCP server started inside the plugin directory (${pluginFallbackDir}). Received relative cwd: ${JSON.stringify(rawCwd)}.`,
+        };
+      }
+      const nonWorkspace = detectNonWorkspaceCwd(env, getProcessCwd());
+      if (nonWorkspace) {
+        return {
+          ok: false,
+          error: `Error: 'cwd' must be an absolute workspace path because this host did not report a workspace root via MCP roots/list and the MCP server started in ${nonWorkspace.place} (${nonWorkspace.dir}), which is not a workspace. Received relative cwd: ${JSON.stringify(rawCwd)}.`,
+        };
+      }
+    }
+    return { ok: true, value: { ...args, cwd: rawCwd } as unknown as T };
+  };
+
+  const server = new McpStdioServer({
+    name: "cline-fast",
+    version: SERVER_VERSION,
+    shouldRequestRoots: (_toolName, args) => {
+      const rawCwd = args.cwd;
+      if (rawCwd !== undefined && rawCwd !== null && typeof rawCwd !== "string") {
+        return false;
+      }
+      if (typeof rawCwd !== "string" || !rawCwd.trim()) return true;
+      const trimmed = rawCwd.trim();
+      const isHome =
+        trimmed === "~" || trimmed.startsWith("~/") || trimmed.startsWith("~\\");
+      return !path.isAbsolute(trimmed) && !isHome;
+    },
+    onWorkspaceRoots: (paths) => {
+      for (const candidate of paths) {
+        try {
+          if (fs.statSync(candidate).isDirectory()) {
+            defaultCwd = candidate;
+            return;
+          }
+        } catch {
+          // Ignore nonexistent root paths
+        }
+      }
+    },
+  });
+
+  const initialDefs = buildToolDefinitions({
+    mode: "mcp",
+    profile: getActiveConfig(),
+    tools: selectedTools,
+  });
+
+  for (const initialDef of initialDefs) {
+    server.registerTool(
+      () => {
+        const defs = buildToolDefinitions({
+          mode: "mcp",
+          profile: getActiveConfig(),
+          tools: selectedTools,
+        });
+        const match = defs.find((d) => d.name === initialDef.name) ?? initialDef;
+        return {
+          name: match.name,
+          description: match.description,
+          inputSchema: match.inputSchema,
+        };
+      },
+      async (args) => {
+        const resolved = resolveToolArgs<Record<string, unknown>>(args);
+        if (!resolved.ok) return { text: resolved.error, isError: true };
+        const cfg = getActiveConfig();
+
+        if (initialDef.name === "batch_search") {
+          return runBatchSearch(resolved.value as unknown as BatchSearchInput, {
+            maxBytes: cfg.maxBytes,
+          });
+        }
+        if (initialDef.name === "apply_edits") {
+          return runApplyEdits(resolved.value as unknown as ApplyEditsInput, {
+            maxBytes: cfg.maxBytes,
+            budgetSec: cfg.mcpBudgetSec,
+          });
+        }
+        if (initialDef.name === "read_slices") {
+          return runReadSlices(resolved.value as unknown as ReadSlicesInput, {
+            maxBytes: cfg.maxBytes,
+          });
+        }
+        if (initialDef.name === "quick_outline") {
+          return runQuickOutline(resolved.value as unknown as QuickOutlineInput, {
+            maxBytes: cfg.maxBytes,
+          });
+        }
+        return runChecks(
+          resolved.value as unknown as RunChecksInput,
+          cfg.mcpBudgetSec * 1000,
+          { maxBytes: cfg.maxBytes },
+        );
+      },
+    );
+  }
+
+  return server;
+}

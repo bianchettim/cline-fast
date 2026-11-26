@@ -1,0 +1,187 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { after, before, describe, it } from "node:test";
+
+const MCP_SERVER_SCRIPT = path.resolve(process.cwd(), "dist", "mcp-server.mjs");
+
+function sendMessages(
+  messages: unknown[],
+  extraArgs: string[] = [],
+  extraEnv: Record<string, string | undefined> = {},
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const env = { ...process.env, ...extraEnv };
+    delete env.CLINE_FAST_TOOLS;
+    delete env.CLINE_FAST_PROFILE;
+    delete env.CLINE_FAST_SCHEMA_COMPAT;
+    for (const [k, v] of Object.entries(extraEnv)) {
+      if (v === undefined) delete env[k];
+      else env[k] = v;
+    }
+
+    const child = spawn(process.execPath, [MCP_SERVER_SCRIPT, ...extraArgs], {
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+      env,
+    });
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject(new Error("MCP server test timed out"));
+    }, 10_000);
+    timer.unref();
+
+    child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+    child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve({ code, stdout, stderr });
+    });
+
+    for (const m of messages) {
+      child.stdin.write(JSON.stringify(m) + "\n");
+    }
+    child.stdin.end();
+  });
+}
+
+describe("cline-fast MCP stdio server", () => {
+  let tmpDir: string;
+
+  before(async () => {
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "cline-fast-mcp-test-"));
+    await fs.writeFile(
+      path.join(tmpDir, "demo.ts"),
+      "export function demoFn(x: number): number {\n  return x * 2;\n}\n",
+      "utf8",
+    );
+  });
+
+  after(async () => {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it("handles initialize, ping, tools/list (ollama-64k minimal schema), and all 5 tools", async () => {
+    const msgs = [
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2024-11-05",
+          capabilities: {},
+          clientInfo: { name: "cline-desktop", version: "0.0.50" },
+        },
+      },
+      { jsonrpc: "2.0", method: "notifications/initialized" },
+      { jsonrpc: "2.0", id: 2, method: "ping" },
+      { jsonrpc: "2.0", id: 3, method: "tools/list" },
+      {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: {
+          name: "batch_search",
+          arguments: { cwd: tmpDir, queries: [{ type: "text", pattern: "demoFn" }] },
+        },
+      },
+      {
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: {
+          name: "quick_outline",
+          arguments: { cwd: tmpDir, paths: ["demo.ts"] },
+        },
+      },
+      {
+        jsonrpc: "2.0",
+        id: 6,
+        method: "tools/call",
+        params: {
+          name: "read_slices",
+          arguments: { cwd: tmpDir, lineRanges: ["demo.ts:1-3"] },
+        },
+      },
+      {
+        jsonrpc: "2.0",
+        id: 7,
+        method: "tools/call",
+        params: {
+          name: "apply_edits",
+          arguments: {
+            cwd: tmpDir,
+            edits: [
+              {
+                path: "demo.ts",
+                hunks: [{ target: "x * 2", replacement: "x * 3" }],
+              },
+            ],
+          },
+        },
+      },
+      {
+        jsonrpc: "2.0",
+        id: 8,
+        method: "tools/call",
+        params: {
+          name: "run_checks",
+          arguments: {
+            cwd: tmpDir,
+            commands: [{ name: "ok", command: `${JSON.stringify(process.execPath)} -e "console.log('MCP_CHK')"` }],
+          },
+        },
+      },
+    ];
+
+    const res = await sendMessages(msgs, ["--profile", "ollama-64k"]);
+    assert.equal(res.code, 0, res.stderr);
+    const parsed = res.stdout.trim().split("\n").map((l) => JSON.parse(l));
+    const init = parsed.find((m) => m.id === 1);
+    assert.equal(init.result.serverInfo.name, "cline-fast");
+
+    const list = parsed.find((m) => m.id === 3);
+    const tools = list.result.tools as Array<{ name: string; inputSchema: Record<string, unknown> }>;
+    assert.deepEqual(
+      tools.map((t) => t.name).sort(),
+      ["apply_edits", "batch_search", "quick_outline", "read_slices", "run_checks"],
+    );
+    // Minimal schema strips minItems/maximum
+    assert.ok(!JSON.stringify(tools[0]!.inputSchema).includes('"minItems"'));
+
+    assert.match(parsed.find((m) => m.id === 4).result.content[0].text, /demo\.ts/);
+    assert.match(parsed.find((m) => m.id === 5).result.content[0].text, /\[function\] demoFn/);
+    assert.match(parsed.find((m) => m.id === 6).result.content[0].text, /return x \* 2/);
+    assert.match(parsed.find((m) => m.id === 7).result.content[0].text, /Applied edits to 1 file/);
+    assert.match(parsed.find((m) => m.id === 8).result.content[0].text, /Checks: 1\/1 passed/);
+  });
+
+  it("supports --tools filtering and --profile standard", async () => {
+    const res = await sendMessages(
+      [
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "test", version: "1" } },
+        },
+        { jsonrpc: "2.0", id: 2, method: "tools/list" },
+      ],
+      ["--profile", "standard", "--tools", "batch_search,quick_outline"],
+    );
+    assert.equal(res.code, 0, res.stderr);
+    const parsed = res.stdout.trim().split("\n").map((l) => JSON.parse(l));
+    const list = parsed.find((m) => m.id === 2);
+    const tools = list.result.tools as Array<{ name: string; inputSchema: Record<string, unknown> }>;
+    assert.deepEqual(tools.map((t) => t.name), ["batch_search", "quick_outline"]);
+    assert.ok(JSON.stringify(tools[0]!.inputSchema).includes('"minItems"'));
+  });
+});

@@ -1,0 +1,76 @@
+{
+  "name": "cline-fast",
+  "version": "0.1.0",
+  "description": "Latency, context-budget & tool-call accelerator plugin and MCP server for Cline Desktop and Cline CLI (optimized for local Ollama 64K and cloud workflows)",
+  "type": "module",
+  "author": "Marcello Bianchetti <bianchettim@gmail.com>",
+  "homepage": "https://github.com/bianchettim/cline-fast#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/bianchettim/cline-fast.git"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "cline-fast": "./scripts/install.mjs",
+    "cline-fast-mcp": "./dist/mcp-server.mjs"
+  },
+  "exports": {
+    ".": "./dist/cline-plugin.js"
+  },
+  "cline": {
+    "plugins": [
+      {
+        "paths": ["./dist/cline-plugin.js"],
+        "capabilities": ["tools", "rules", "commands"]
+      }
+    ]
+  },
+  "peerDependencies": {
+    "@cline/sdk": "*"
+  },
+  "peerDependenciesMeta": {
+    "@cline/sdk": {
+      "optional": true
+    }
+  },
+  "files": [
+    "dist/*.js",
+    "dist/*.mjs",
+    "rules/cline-fast.md",
+    "scripts/install.mjs",
+    "install.sh",
+    "install.ps1",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && node scripts/test.mjs",
+    "install:plugin": "node scripts/install.mjs install --mode plugin",
+    "install:mcp": "node scripts/install.mjs install --mode mcp",
+    "update:plugin": "node scripts/install.mjs update",
+    "uninstall:plugin": "node scripts/install.mjs uninstall",
+    "doctor": "node scripts/install.mjs doctor",
+    "benchmark": "node dist/benchmark.mjs"
+  },
+  "keywords": [
+    "cline",
+    "cline-desktop",
+    "cline-plugin",
+    "ollama",
+    "mcp",
+    "performance",
+    "batch",
+    "developer-tools"
+  ],
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  }
+}

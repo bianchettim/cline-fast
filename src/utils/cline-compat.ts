@@ -1,0 +1,300 @@
+import {
+  ALL_TOOLS,
+  type ClineFastToolName,
+  type ResolvedClineFastConfig,
+} from "./profile.js";
+
+export interface ClineToolDefinition {
+  name: ClineFastToolName;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  timeoutMs: number;
+}
+
+const MINIMAL_SCHEMA_STRIPPED_KEYWORDS = new Set([
+  "minimum",
+  "maximum",
+  "exclusiveMinimum",
+  "exclusiveMaximum",
+  "minItems",
+  "maxItems",
+  "minLength",
+  "maxLength",
+  "pattern",
+  "multipleOf",
+]);
+
+/**
+ * Recursively strips JSON Schema constraint keywords (minimum, maximum, minItems,
+ * maxItems, etc.) for strict JSON Schema hosts and smaller local models while
+ * preserving schema structure and property names (including properties literally
+ * named "pattern"). Runtime validation inside every tool remains unchanged.
+ */
+export function sanitizeSchemaToMinimalSubset(
+  node: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(node)) {
+    if (MINIMAL_SCHEMA_STRIPPED_KEYWORDS.has(key)) continue;
+    if (
+      key === "properties" &&
+      value !== null &&
+      typeof value === "object" &&
+      !Array.isArray(value)
+    ) {
+      const props: Record<string, unknown> = {};
+      for (const [propName, propSchema] of Object.entries(
+        value as Record<string, unknown>,
+      )) {
+        props[propName] =
+          propSchema !== null &&
+          typeof propSchema === "object" &&
+          !Array.isArray(propSchema)
+            ? sanitizeSchemaToMinimalSubset(propSchema as Record<string, unknown>)
+            : propSchema;
+      }
+      out.properties = props;
+    } else if (
+      key === "items" &&
+      value !== null &&
+      typeof value === "object" &&
+      !Array.isArray(value)
+    ) {
+      out.items = sanitizeSchemaToMinimalSubset(value as Record<string, unknown>);
+    } else if (Array.isArray(value)) {
+      out[key] = value.map((item) =>
+        item !== null && typeof item === "object" && !Array.isArray(item)
+          ? sanitizeSchemaToMinimalSubset(item as Record<string, unknown>)
+          : item,
+      );
+    } else if (value !== null && typeof value === "object") {
+      out[key] = sanitizeSchemaToMinimalSubset(value as Record<string, unknown>);
+    } else {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+export function buildToolDefinitions(opts: {
+  mode: "plugin" | "mcp";
+  profile: ResolvedClineFastConfig;
+  tools?: ReadonlySet<ClineFastToolName>;
+}): ClineToolDefinition[] {
+  const { mode, profile } = opts;
+  const selected = opts.tools ?? profile.tools;
+  const budgetSec = mode === "plugin" ? profile.pluginBudgetSec : profile.mcpBudgetSec;
+  const maxBytes = profile.maxBytes;
+  const defaultMaxChars = Math.min(8_500, Math.max(1_500, maxBytes - 300));
+  const cwdNote =
+    mode === "plugin"
+      ? "cwd optional (defaults to session workspace)."
+      : "Pass absolute cwd if host omits MCP roots/list.";
+
+  const rawDefs: ClineToolDefinition[] = [
+    {
+      name: "batch_search",
+      timeoutMs: 65_000,
+      description: `Run up to 20 parallel queries in 1 call: text, regex, glob (*/{a,b}, no |), fuzzy paths, or read-only git (status/diff/log/show/branch/ls-files/blame). ${cwdNote} Output <= ${maxBytes}B UTF-8.`,
+      inputSchema: {
+        type: "object",
+        properties: {
+          cwd: { type: "string" },
+          queries: {
+            type: "array",
+            minItems: 1,
+            maxItems: 20,
+            items: {
+              type: "object",
+              properties: {
+                type: {
+                  type: "string",
+                  enum: ["text", "regex", "glob", "fuzzy", "git"],
+                },
+                pattern: { type: "string" },
+                path: { type: "string" },
+                glob: { type: "string" },
+                multiline: { type: "boolean" },
+                outputMode: {
+                  type: "string",
+                  enum: ["content", "files_with_matches", "count"],
+                },
+                fileType: { type: "string" },
+                sortBy: { type: "string", enum: ["path", "mtime"] },
+                caseSensitive: { type: "boolean" },
+                contextLines: { type: "integer", minimum: 0, maximum: 10 },
+                maxResults: { type: "integer", minimum: 1, maximum: 200 },
+              },
+              required: ["type", "pattern"],
+            },
+          },
+          maxChars: { type: "integer", minimum: 500, maximum: maxBytes },
+        },
+        required: ["queries"],
+      },
+    },
+    {
+      name: "apply_edits",
+      timeoutMs: (budgetSec + 10) * 1000,
+      description: `Atomic multi-hunk/multi-file edits (1-50 files) + optional shell verify (<= ${budgetSec}s). Exact target in 1-based startLine..endLine window (or replaceAll). Nonempty hunks XOR full-file create (overwrite replaces). bestEffort=true commits valid files per file and skips verify on failure. ${cwdNote}`,
+      inputSchema: {
+        type: "object",
+        properties: {
+          cwd: { type: "string" },
+          edits: {
+            type: "array",
+            minItems: 1,
+            maxItems: 50,
+            items: {
+              type: "object",
+              properties: {
+                path: { type: "string" },
+                hunks: {
+                  type: "array",
+                  items: {
+                    type: "object",
+                    properties: {
+                      target: { type: "string" },
+                      replacement: { type: "string" },
+                      startLine: { type: "integer", minimum: 1 },
+                      endLine: { type: "integer", minimum: 1 },
+                      replaceAll: { type: "boolean" },
+                    },
+                    required: ["target", "replacement"],
+                  },
+                },
+                create: { type: "string" },
+                overwrite: { type: "boolean" },
+              },
+              required: ["path"],
+            },
+          },
+          dryRun: { type: "boolean" },
+          bestEffort: { type: "boolean" },
+          verify: { type: "string" },
+          verifyTimeoutSec: {
+            type: "integer",
+            minimum: 1,
+            maximum: budgetSec,
+          },
+          maxVerifyChars: {
+            type: "integer",
+            minimum: 300,
+            maximum: Math.max(1_000, maxBytes - 800),
+          },
+        },
+        required: ["edits"],
+      },
+    },
+    {
+      name: "quick_outline",
+      timeoutMs: 30_000,
+      description: `Extract symbol/section [startLine, endLine] maps across up to 40 files (TS/JS/HTML/Vue/Svelte/CSS/Py/Go/Rust/Java/MD/JSON/YAML) before targeted read_files(start_line, end_line). ${cwdNote} Default maxChars=${defaultMaxChars}.`,
+      inputSchema: {
+        type: "object",
+        properties: {
+          cwd: { type: "string" },
+          paths: {
+            type: "array",
+            minItems: 1,
+            maxItems: 40,
+            items: { type: "string" },
+          },
+          maxChars: { type: "integer", minimum: 1000, maximum: maxBytes },
+        },
+        required: ["paths"],
+      },
+    },
+    {
+      name: "read_slices",
+      timeoutMs: 30_000,
+      description: `Batch symbol outlines (up to 40 files) plus small <=120-line slices (lineRanges: 'path:start-end,s2-e2'). For >150 known lines, use built-in read_files(start_line, end_line). ${cwdNote}`,
+      inputSchema: {
+        type: "object",
+        properties: {
+          cwd: { type: "string" },
+          outlines: {
+            type: "array",
+            maxItems: 40,
+            items: { type: "string" },
+          },
+          slices: {
+            type: "array",
+            maxItems: 30,
+            items: {
+              type: "object",
+              properties: {
+                path: { type: "string" },
+                ranges: {
+                  type: "array",
+                  minItems: 1,
+                  items: {
+                    type: "array",
+                    minItems: 2,
+                    maxItems: 2,
+                    items: { type: "integer", minimum: 1 },
+                  },
+                },
+              },
+              required: ["path", "ranges"],
+            },
+          },
+          lineRanges: {
+            type: "array",
+            maxItems: 30,
+            items: { type: "string" },
+          },
+          maxChars: { type: "integer", minimum: 1000, maximum: maxBytes },
+        },
+      },
+    },
+    {
+      name: "run_checks",
+      timeoutMs: (budgetSec + 10) * 1000,
+      description: `Run up to 12 independent build/lint/test commands concurrently (concurrency 1-8, shared ${budgetSec}s budget). outputMode 'compact' (default) collapses passes and head-tail folds failures; 'full' keeps passing stdout. ${cwdNote}`,
+      inputSchema: {
+        type: "object",
+        properties: {
+          cwd: { type: "string" },
+          commands: {
+            type: "array",
+            minItems: 1,
+            maxItems: 12,
+            items: {
+              type: "object",
+              properties: {
+                name: { type: "string" },
+                command: { type: "string" },
+                cwd: { type: "string" },
+                timeoutSec: {
+                  type: "integer",
+                  minimum: 1,
+                  maximum: budgetSec,
+                },
+              },
+              required: ["command"],
+            },
+          },
+          concurrency: { type: "integer", minimum: 1, maximum: 8 },
+          timeoutSec: {
+            type: "integer",
+            minimum: 1,
+            maximum: budgetSec,
+          },
+          outputMode: { type: "string", enum: ["compact", "full"] },
+          maxChars: { type: "integer", minimum: 500, maximum: maxBytes },
+        },
+        required: ["commands"],
+      },
+    },
+  ];
+
+  const activeSet = selected ?? new Set<ClineFastToolName>(ALL_TOOLS);
+  return rawDefs
+    .filter((def) => activeSet.has(def.name))
+    .map((def) =>
+      profile.schemaCompat === "minimal"
+        ? { ...def, inputSchema: sanitizeSchemaToMinimalSubset(def.inputSchema) }
+        : def,
+    );
+}

@@ -1,0 +1,187 @@
+import assert from "node:assert/strict";
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { after, before, describe, it } from "node:test";
+import {
+  analyzeClineSessions,
+  discoverClineSessions,
+  formatCompareReport,
+  formatMetricsReport,
+} from "../src/benchmark-core.js";
+
+describe("Cline session benchmark analyzer", () => {
+  let tmpRoot: string;
+  let dataDir: string;
+  let beforeSessDir: string;
+  let afterSessDir: string;
+  let hooksPath: string;
+
+  before(async () => {
+    tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "cline-fast-bench-test-"));
+    dataDir = path.join(tmpRoot, "cline-data");
+    const sessionsDir = path.join(dataDir, "sessions");
+    beforeSessDir = path.join(sessionsDir, "session_1000_before");
+    afterSessDir = path.join(sessionsDir, "session_2000_after");
+    await fs.mkdir(beforeSessDir, { recursive: true });
+    await fs.mkdir(afterSessDir, { recursive: true });
+    await fs.mkdir(path.join(dataDir, "logs"), { recursive: true });
+
+    // Baseline session (without cline-fast): high context, compaction, fragmented tools
+    await fs.writeFile(
+      path.join(beforeSessDir, "session_1000_before.json"),
+      JSON.stringify({
+        session_id: "session_1000_before",
+        source: "desktop",
+        started_at: "2026-11-20T10:00:00.000Z",
+        provider: "ollama",
+        model: "qwen3.8_27b_q8-cline:latest",
+      }),
+      "utf8",
+    );
+    await fs.writeFile(
+      path.join(beforeSessDir, "session_1000_before.compaction.json"),
+      JSON.stringify({ version: 1, source_message_count: 80, messages: [] }),
+      "utf8",
+    );
+    await fs.writeFile(
+      path.join(beforeSessDir, "session_1000_before.messages.json"),
+      JSON.stringify({
+        messages: [
+          {
+            role: "assistant",
+            metrics: { inputTokens: 15000, outputTokens: 120, cacheReadTokens: 0 },
+            content: [
+              { type: "tool_use", name: "run_commands", input: { command: "rg foo src/" } },
+            ],
+          },
+          {
+            role: "user",
+            content: [
+              { type: "tool_result", name: "run_commands", content: "x".repeat(4000) },
+            ],
+          },
+          {
+            role: "assistant",
+            metrics: { inputTokens: 52000, outputTokens: 200, cacheReadTokens: 26000 },
+            content: [
+              { type: "tool_use", name: "editor", input: { path: "src/a.ts" } },
+            ],
+          },
+          {
+            role: "assistant",
+            metrics: { inputTokens: 54000, outputTokens: 180, cacheReadTokens: 27000 },
+            content: [
+              { type: "tool_use", name: "editor", input: { path: "src/a.ts" } },
+            ],
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    // Optimized session (with cline-fast): batched calls, high KV cache hit, no compaction
+    await fs.writeFile(
+      path.join(afterSessDir, "session_2000_after.json"),
+      JSON.stringify({
+        session_id: "session_2000_after",
+        source: "desktop",
+        started_at: "2026-11-25T10:00:00.000Z",
+        provider: "ollama",
+        model: "qwen3.8_27b_q8-cline:latest",
+      }),
+      "utf8",
+    );
+    await fs.writeFile(
+      path.join(afterSessDir, "session_2000_after.messages.json"),
+      JSON.stringify({
+        messages: [
+          {
+            role: "assistant",
+            metrics: { inputTokens: 14000, outputTokens: 160, cacheReadTokens: 12600 },
+            content: [
+              {
+                type: "tool_use",
+                name: "batch_search",
+                input: {
+                  queries: [
+                    { type: "text", pattern: "foo" },
+                    { type: "glob", pattern: "*.ts" },
+                    { type: "git", pattern: "status --short" },
+                  ],
+                },
+              },
+            ],
+          },
+          {
+            role: "user",
+            content: [
+              { type: "tool_result", name: "batch_search", content: "ok" },
+            ],
+          },
+          {
+            role: "assistant",
+            metrics: { inputTokens: 18000, outputTokens: 210, cacheReadTokens: 17100 },
+            content: [
+              {
+                type: "tool_use",
+                name: "cline-fast__apply_edits",
+                input: {
+                  edits: [{ path: "src/a.ts" }, { path: "src/b.ts" }],
+                  verify: "npm test",
+                },
+              },
+            ],
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    hooksPath = path.join(dataDir, "logs", "hooks.jsonl");
+    await fs.writeFile(
+      hooksPath,
+      [
+        JSON.stringify({
+          hookName: "tool_result",
+          sessionContext: { rootSessionId: "session_2000_after" },
+          tool_result: { name: "batch_search", durationMs: 14 },
+        }),
+        JSON.stringify({
+          hookName: "tool_result",
+          sessionContext: { rootSessionId: "session_1000_before" },
+          tool_result: { name: "run_commands", durationMs: 42 },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+  });
+
+  after(async () => {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  });
+
+  it("discovers sessions, splits usage, tracks KV cache & compaction, and compares before/after", async () => {
+    const discovered = await discoverClineSessions(undefined, { CLINE_DATA_DIR: dataDir });
+    assert.equal(discovered.length, 2);
+
+    const split = await analyzeClineSessions(discovered, { hooksLogPath: hooksPath });
+    assert.equal(split.overall.sessions, 2);
+    assert.equal(split.overall.sessionsWithClineFast, 1);
+    assert.equal(split.overall.compactedSessions, 1);
+    assert.equal(split.withoutClineFast.sessions, 1);
+    assert.equal(split.withoutClineFast.readonlyShellCmds, 1);
+    assert.equal(split.withoutClineFast.sameFileConsecutiveEdits, 1);
+    assert.equal(split.withClineFast.sessions, 1);
+    assert.equal(split.withClineFast.logicalActions, 6); // 3 search + (2 edits + 1 verify)
+    assert.equal(split.withClineFast.clineFastToolCalls.batch_search, 1);
+    assert.equal(split.withClineFast.clineFastToolCalls.apply_edits, 1);
+    assert.ok(split.withClineFast.kvCacheHitRate > split.withoutClineFast.kvCacheHitRate);
+    assert.equal(split.overall.toolDurationsMs?.batch_search?.medianMs, 14);
+
+    const report = formatMetricsReport("Overall", split.overall);
+    assert.match(report, /KV cache hit=/);
+    const cmp = formatCompareReport(split.withoutClineFast, split.withClineFast);
+    assert.match(cmp, /Turns \/ 10 actions/);
+  });
+});

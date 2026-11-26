@@ -1,2 +1,142 @@
 # cline-fast
-Porting of agy-fast for cline using OpenAPI compatible provider
+
+**Latency, Context-Budget & Tool-Call Accelerator for Cline Desktop and Cline CLI**
+
+`cline-fast` is a zero-runtime-dependency port of [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast) tailored for **Cline Desktop**, **Cline CLI**, and local/remote LLM setups (including **64K-context Ollama** servers with `OLLAMA_NUM_PARALLEL=1`).
+
+It consolidates fragmented searches, large-file symbol discovery, multi-file edits, and build/test commands into 5 batched tools — while keeping tool responses compact and injecting a static, KV-cache-friendly workspace snapshot once at session startup.
+
+---
+
+## Dual-Mode Architecture
+
+| Mode | Entrypoint | Best For | Key Features |
+| :--- | :--- | :--- | :--- |
+| **Native ClineCore Plugin** *(default)* | [`dist/cline-plugin.js`](dist/cline-plugin.js) | **Cline Desktop 3.0+** & **Cline CLI** | In-process tools (zero IPC overhead), static `api.registerRule()` snapshot (100% KV-cache prefix reuse), 150 s execution budget, `/fast-status` & `/fast-snapshot` slash commands |
+| **Standalone MCP + `--cli`** *(fallback)* | [`dist/mcp-server.mjs`](dist/mcp-server.mjs) | **VS Code Cline**, MCP-only hosts, scripts | Standard JSON-RPC 2.0 stdio MCP server (`50 s` safe timeout budget) + direct `--cli` runner |
+
+---
+
+## Quick Start
+
+**Requirements:** **Node.js >= 22** (required by ClineCore). Optional: [`ripgrep` (`rg`)](https://github.com/BurntSushi/ripgrep) for faster code search (falls back to pure Node.js automatically).
+
+### Native Plugin Install (Recommended)
+
+```bash
+# Via Cline CLI directly from GitHub
+cline-cli plugin install --git github.com/bianchettim/cline-fast
+
+# Or via the one-command installer (macOS / Linux)
+curl -fsSL https://raw.githubusercontent.com/bianchettim/cline-fast/main/install.sh | sh
+
+# Windows PowerShell
+irm https://raw.githubusercontent.com/bianchettim/cline-fast/main/install.ps1 | iex
+```
+
+### Local Clone Install
+
+```bash
+git clone https://github.com/bianchettim/cline-fast.git
+cd cline-fast
+node scripts/install.mjs install --mode plugin --profile ollama-64k
+```
+
+### Standalone MCP Fallback (Cline Desktop / VS Code Cline)
+
+```bash
+node scripts/install.mjs install --mode mcp --profile ollama-64k
+```
+
+Or add to `~/.cline/data/settings/cline_mcp_settings.json`:
+
+```json
+{
+  "mcpServers": {
+    "cline-fast": {
+      "transport": {
+        "type": "stdio",
+        "command": "node",
+        "args": ["/path/to/cline-fast/dist/mcp-server.mjs", "--profile", "ollama-64k"]
+      }
+    }
+  }
+}
+```
+
+---
+
+## Profiles (`ollama-64k` vs `standard`)
+
+`cline-fast` ships with two built-in presets, configurable globally at `~/.cline/data/settings/cline-fast.json` or per-project at `<workspace>/.cline/cline-fast.json`:
+
+| Setting | `ollama-64k` *(default)* | `standard` |
+| :--- | :--- | :--- |
+| **Inline Output Cap (`maxBytes`)** | `8,000` UTF-8 bytes | `16,000` UTF-8 bytes |
+| **Snapshot Cap (`maxSnapshotBytes`)** | `1,200` bytes | `1,600` bytes |
+| **JSON Schema (`schemaCompat`)** | `minimal` (strips range/length keywords for cleaner local-model tool calling) | `standard` |
+| **Routing Rules (`compactRules`)** | Ultra-compact (~1.2 KB) | Detailed (~1.8 KB) |
+| **Single-Slot GPU Guidance** | Warns against `spawn_agent` for routine lookups (`OLLAMA_NUM_PARALLEL=1`) | Disabled |
+
+Switch profiles anytime:
+
+```bash
+node scripts/install.mjs config --profile standard
+node scripts/install.mjs config --profile ollama-64k
+```
+
+---
+
+## The 5 Tools
+
+1. **`batch_search`** — Run up to **20 mixed queries** (`text`, `regex`, `glob`, `fuzzy`, read-only `git`) concurrently in one call.
+2. **`quick_outline`** — Map `[startLine, endLine]` symbols across up to **40 files** (15 languages/formats: TS/JS, Vue/Svelte/HTML, CSS/SCSS, Python, Go, Rust, Java/Kotlin/C#/C/C++, GDScript, Shell, Markdown, JSON/YAML) before targeted `read_files(start_line, end_line)`.
+3. **`read_slices`** — Combine symbol outlines with small targeted line ranges (`lineRanges: ["src/app.ts:1-60"]`).
+4. **`apply_edits`** — Atomic multi-hunk & multi-file edits (up to **50 files**), optional `bestEffort: true` per-file commits with closest-line hints on mismatch, and inline `verify` command.
+5. **`run_checks`** — Run up to **12 build/lint/test commands** concurrently with `compact` (default, head-tail folded failures) or `full` output.
+
+---
+
+## Offline Cline Session Benchmark
+
+Measure your real Cline Desktop / CLI sessions locally under `~/.cline/data/sessions/` (nothing leaves your machine):
+
+```bash
+# Baseline & aggregate metrics across all local sessions
+node dist/benchmark.mjs analyze --local
+
+# Compare sessions with vs. without cline-fast
+node dist/benchmark.mjs analyze --local --split-usage
+
+# Compare two specific sessions
+node dist/benchmark.mjs compare --before ~/.cline/data/sessions/session_A --after ~/.cline/data/sessions/session_B
+```
+
+Tracks `turns / 10 actions`, `singleToolRatio`, batching factor, **Ollama KV-cache hit rate** (`cacheReadTokens / inputTokens`), context saturation (`>=48K` turns), compaction counts, and per-tool byte footprint.
+
+---
+
+## Diagnostics, Updates & Uninstall
+
+```bash
+node scripts/install.mjs doctor
+node scripts/install.mjs update --check
+node scripts/install.mjs uninstall
+```
+
+---
+
+## Development
+
+```bash
+npm install
+npm run typecheck
+npm run build
+npm test
+```
+
+## Attribution & License
+
+MIT License — see [LICENSE](LICENSE).
+
+Ported from [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast) (MIT) and adapted for Cline Desktop, ClineCore plugins, and local Ollama workflows.

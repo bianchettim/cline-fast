@@ -1,0 +1,16 @@
+# cline-fast Routing Rules
+
+Prefer batching with `cline-fast` tools to minimize LLM round-trips and protect context budget:
+
+| Task | Tool | Notes |
+| :--- | :--- | :--- |
+| >=2 searches, globs, fuzzy paths, or read-only `git` (`status`/`diff`/`log`/`show`) | `batch_search` | Up to 20 queries in 1 call; never shell out `rg`/`grep`/`find`/`ls`/`git status` |
+| Inspect unknown large files (>300 lines) | `quick_outline` (or `read_slices`) | Map symbol line ranges first, then call `read_files(start_line, end_line)` |
+| Edit >=2 hunks/files or edit + verify | `apply_edits` | Atomic multi-file edits + optional `verify`; use `bestEffort: true` for >=3 files |
+| Run >=2 independent build/lint/test commands | `run_checks` | Concurrent execution; `outputMode: "compact"` (default) keeps failure diagnostics |
+
+## Context & Latency Hygiene
+1. **One batched call per phase**: combine related searches into 1 `batch_search`, related edits into 1 `apply_edits`, and independent checks into 1 `run_checks`.
+2. **Never read whole large files blindly**: outline with `quick_outline` first, then read exact ranges with `read_files(start_line, end_line)`.
+3. **Use the workspace snapshot**: check the `[cline-fast workspace snapshot]` when present before running directory listings or `git status`.
+4. **Local 64K / single-slot GPU hygiene**: avoid `spawn_agent` or teams for routine searches/edits (serializes GPU and evicts parent KV cache); batch locally instead to delay context compaction.
