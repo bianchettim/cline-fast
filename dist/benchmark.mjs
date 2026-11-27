@@ -71,6 +71,50 @@ function parseInputObject(raw) {
   }
   return null;
 }
+var OUTPUT_CUTOFF_RE = /cut off because it reached the model/i;
+function extractMessageText(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const chunks = [];
+  for (const part of content) {
+    if (typeof part === "string") {
+      chunks.push(part);
+    } else if (part && typeof part === "object") {
+      const text = part.text;
+      if (typeof text === "string") chunks.push(text);
+    }
+  }
+  return chunks.join("\n");
+}
+function extractReadFilePaths(input) {
+  if (!input) return [];
+  const seen = /* @__PURE__ */ new Set();
+  const addPath = (raw) => {
+    if (typeof raw !== "string") return;
+    const trimmed = raw.trim();
+    if (trimmed) seen.add(trimmed);
+  };
+  let filesVal = input.files;
+  if (typeof filesVal === "string") {
+    try {
+      filesVal = JSON.parse(filesVal);
+    } catch {
+      filesVal = null;
+    }
+  }
+  if (Array.isArray(filesVal)) {
+    for (const item of filesVal) {
+      if (typeof item === "string") {
+        addPath(item);
+      } else if (item && typeof item === "object") {
+        const obj = item;
+        addPath(obj.path ?? obj.file_path);
+      }
+    }
+  }
+  addPath(input.path ?? input.file_path);
+  return [...seen];
+}
 function countLogicalActions(toolName, input) {
   if (toolName === "batch_search") {
     const q = input?.queries;
@@ -240,6 +284,10 @@ function computeMetricsFromSessions(records, toolDurationsMs) {
   let turnsWithInputTokens = 0;
   let over48kTurns = 0;
   let toolResultBytesTotal = 0;
+  let outputCutoffs = 0;
+  let compactionDrops = 0;
+  let duplicateFileReads = 0;
+  const dupStatsByPath = /* @__PURE__ */ new Map();
   for (const sess of records) {
     if (sess.compacted) {
       compactedSessions += 1;
@@ -249,6 +297,8 @@ function computeMetricsFromSessions(records, toolDurationsMs) {
     models[modelId] = (models[modelId] ?? 0) + 1;
     let sessionUsedClineFast = false;
     let lastEditedPath = null;
+    let prevInputTokens = null;
+    const sessionReadCounts = /* @__PURE__ */ new Map();
     for (const msg of sess.messages) {
       const parts = Array.isArray(msg.content) ? msg.content : [];
       if (msg.role === "assistant") {
@@ -257,6 +307,10 @@ function computeMetricsFromSessions(records, toolDurationsMs) {
         const outTok = msg.metrics?.outputTokens;
         const cacheTok = msg.metrics?.cacheReadTokens;
         if (typeof inTok === "number" && Number.isFinite(inTok) && inTok > 0) {
+          if (prevInputTokens !== null && prevInputTokens - inTok > 1e4) {
+            compactionDrops += 1;
+          }
+          prevInputTokens = inTok;
           totalInputTokens += inTok;
           turnsWithInputTokens += 1;
           if (inTok > peakInputTokens) peakInputTokens = inTok;
@@ -298,6 +352,9 @@ function computeMetricsFromSessions(records, toolDurationsMs) {
             }
           } else if (name === "read_files") {
             readFilesCalls += 1;
+            for (const fp of extractReadFilePaths(inputObj)) {
+              sessionReadCounts.set(fp, (sessionReadCounts.get(fp) ?? 0) + 1);
+            }
           } else if (name === "search_codebase") {
             searchCodebaseCalls += 1;
           } else if (name === "spawn_agent") {
@@ -314,19 +371,40 @@ function computeMetricsFromSessions(records, toolDurationsMs) {
             lastEditedPath = null;
           }
         }
-      } else if (msg.role === "user") {
-        for (const part of parts) {
-          if (!part || typeof part !== "object") continue;
-          const tr = part;
-          if (tr.type !== "tool_result" && tr.type !== "tool-result") continue;
-          const name = normalizeToolName(tr.name || tr.toolName);
-          const bytes = Buffer.byteLength(JSON.stringify(tr.content ?? ""), "utf8");
-          toolResultBytesTotal += bytes;
-          toolResultBytesByTool[name] = (toolResultBytesByTool[name] ?? 0) + bytes;
+      } else if (msg.role === "user" || msg.role === "system") {
+        if (OUTPUT_CUTOFF_RE.test(extractMessageText(msg.content))) {
+          outputCutoffs += 1;
+        }
+        if (msg.role === "user") {
+          for (const part of parts) {
+            if (!part || typeof part !== "object") continue;
+            const tr = part;
+            if (tr.type !== "tool_result" && tr.type !== "tool-result") continue;
+            const name = normalizeToolName(tr.name || tr.toolName);
+            const bytes = Buffer.byteLength(JSON.stringify(tr.content ?? ""), "utf8");
+            toolResultBytesTotal += bytes;
+            toolResultBytesByTool[name] = (toolResultBytesByTool[name] ?? 0) + bytes;
+          }
         }
       }
     }
+    for (const [fp, count] of sessionReadCounts.entries()) {
+      if (count > 1) {
+        const excess = count - 1;
+        duplicateFileReads += excess;
+        const prev = dupStatsByPath.get(fp) ?? { reads: 0, excessReads: 0 };
+        prev.reads += count;
+        prev.excessReads += excess;
+        dupStatsByPath.set(fp, prev);
+      }
+    }
     if (sessionUsedClineFast) sessionsWithClineFast += 1;
+  }
+  let topDuplicateFileRead;
+  for (const [fp, st] of dupStatsByPath.entries()) {
+    if (!topDuplicateFileRead || st.excessReads > topDuplicateFileRead.excessReads || st.excessReads === topDuplicateFileRead.excessReads && st.reads > topDuplicateFileRead.reads || st.excessReads === topDuplicateFileRead.excessReads && st.reads === topDuplicateFileRead.reads && fp < topDuplicateFileRead.path) {
+      topDuplicateFileRead = { path: fp, reads: st.reads, excessReads: st.excessReads };
+    }
   }
   return {
     sessions: records.length,
@@ -361,6 +439,10 @@ function computeMetricsFromSessions(records, toolDurationsMs) {
     over48kContextRatio: turnsWithInputTokens > 0 ? +(over48kTurns / turnsWithInputTokens).toFixed(4) : 0,
     toolResultBytesTotal,
     toolResultBytesByTool,
+    outputCutoffs,
+    compactionDrops,
+    duplicateFileReads,
+    ...topDuplicateFileRead ? { topDuplicateFileRead } : {},
     ...toolDurationsMs && Object.keys(toolDurationsMs).length > 0 ? { toolDurationsMs } : {}
   };
 }
@@ -407,6 +489,7 @@ async function analyzeClineSessions(paths, options = {}) {
 function formatMetricsReport(label, m) {
   const pct = (v) => `${(v * 100).toFixed(1)}%`;
   const kb = (b) => `${(b / 1024).toFixed(1)} KB`;
+  const topDupSuffix = m.topDuplicateFileRead ? ` (top: ${path2.posix.basename(m.topDuplicateFileRead.path.replace(/\\/g, "/"))} x${m.topDuplicateFileRead.reads})` : "";
   const lines = [
     `=== ${label} ===`,
     `Sessions: ${m.sessions} (with cline-fast: ${m.sessionsWithClineFast}, compacted: ${m.compactedSessions})`,
@@ -416,7 +499,8 @@ function formatMetricsReport(label, m) {
     `Context & KV Cache: avg=${m.avgInputTokens.toLocaleString("en-US")} tok, peak=${m.peakInputTokens.toLocaleString("en-US")} tok, >=48K=${pct(m.over48kContextRatio)}, KV cache hit=${pct(m.kvCacheHitRate)}`,
     `Tokens: input=${m.totalInputTokens.toLocaleString("en-US")}, cache_read=${m.totalCacheReadTokens.toLocaleString("en-US")}, output=${m.totalOutputTokens.toLocaleString("en-US")}`,
     `Tool result payload: ${kb(m.toolResultBytesTotal)} total`,
-    `Built-in patterns: read_files=${m.readFilesCalls}, editor=${m.editorCalls} (consecutive same-file=${m.sameFileConsecutiveEdits}), run_commands=${m.runCommandsCalls} (read-only=${m.readonlyShellCmds}), spawn_agent=${m.spawnAgentCalls}`
+    `Built-in patterns: read_files=${m.readFilesCalls}, editor=${m.editorCalls} (consecutive same-file=${m.sameFileConsecutiveEdits}), run_commands=${m.runCommandsCalls} (read-only=${m.readonlyShellCmds}), spawn_agent=${m.spawnAgentCalls}`,
+    `Diagnostics: output cutoffs=${m.outputCutoffs}, compaction drops(>10K)=${m.compactionDrops}, duplicate read_files=${m.duplicateFileReads}${topDupSuffix}`
   ];
   const fastEntries = Object.entries(m.clineFastToolCalls);
   if (fastEntries.length > 0) {
@@ -446,7 +530,10 @@ function formatCompareReport(before, after) {
     `KV cache hit rate:     ${(before.kvCacheHitRate * 100).toFixed(1)}% -> ${(after.kvCacheHitRate * 100).toFixed(1)}%`,
     `Avg input context:     ${before.avgInputTokens} -> ${after.avgInputTokens} (${deltaPct(before.avgInputTokens, after.avgInputTokens)})`,
     `Tool bytes / action:   ${before.logicalActions ? Math.round(before.toolResultBytesTotal / before.logicalActions) : 0} B -> ${after.logicalActions ? Math.round(after.toolResultBytesTotal / after.logicalActions) : 0} B`,
-    `Compacted sessions:    ${before.compactedSessions}/${before.sessions} -> ${after.compactedSessions}/${after.sessions}`
+    `Compacted sessions:    ${before.compactedSessions}/${before.sessions} -> ${after.compactedSessions}/${after.sessions}`,
+    `Output cutoffs:        ${before.outputCutoffs} -> ${after.outputCutoffs}`,
+    `Compaction drops>10K:  ${before.compactionDrops} -> ${after.compactionDrops}`,
+    `Duplicate read_files:  ${before.duplicateFileReads} -> ${after.duplicateFileReads}`
   ].join("\n");
 }
 

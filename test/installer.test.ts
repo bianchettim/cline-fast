@@ -69,13 +69,27 @@ describe("cline-fast installer, config, doctor, and uninstall", () => {
     assert.equal(parsedPlugin.pluginSmoke.toolNames.length, 5);
     assert.equal(parsedPlugin.mcpSmoke.tools.length, 5);
 
-    // 2. Config switch to standard
+    // 2. Config switch to standard, ollama-96k, and back to ollama-64k
     const cfgRes = runInstaller(["config", "--profile", "standard", "--auto-update", "notify", "--json"], baseEnv);
     assert.equal(cfgRes.status, 0, cfgRes.stderr);
     const parsedCfg = JSON.parse(cfgRes.stdout);
     assert.equal(parsedCfg.profileConfig.profile, "standard");
     assert.equal(parsedCfg.profileConfig.maxBytes, 16000);
     assert.equal(parsedCfg.updaterConfig.autoUpdate, "notify");
+
+    const cfg96Res = runInstaller(["config", "--profile", "ollama-96k", "--json"], baseEnv);
+    assert.equal(cfg96Res.status, 0, cfg96Res.stderr);
+    const parsed96Cfg = JSON.parse(cfg96Res.stdout);
+    assert.equal(parsed96Cfg.profileConfig.profile, "ollama-96k");
+    assert.equal(parsed96Cfg.profileConfig.maxBytes, 12000);
+    assert.equal(parsed96Cfg.profileConfig.schemaCompat, "minimal");
+
+    const cfg64Res = runInstaller(["config", "--profile", "ollama-64k", "--json"], baseEnv);
+    assert.equal(cfg64Res.status, 0, cfg64Res.stderr);
+    const parsed64Cfg = JSON.parse(cfg64Res.stdout);
+    assert.equal(parsed64Cfg.profileConfig.profile, "ollama-64k");
+    assert.equal(parsed64Cfg.profileConfig.maxBytes, 8000);
+    assert.equal(parsed64Cfg.profileConfig.schemaCompat, "minimal");
 
     // 3. Install MCP mode & verify existing chrome-devtools entry is preserved
     const instMcp = runInstaller(["install", "--mode", "mcp", "--profile", "ollama-64k", "--json"], baseEnv);

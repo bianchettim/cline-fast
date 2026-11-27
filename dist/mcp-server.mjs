@@ -8932,6 +8932,17 @@ var PROFILE_DEFAULTS = {
     mcpBudgetSec: 50,
     snapshotEnabled: true
   },
+  "ollama-96k": {
+    profile: "ollama-96k",
+    maxBytes: 12e3,
+    maxSnapshotBytes: 1400,
+    schemaCompat: "minimal",
+    compactRules: true,
+    includeOllamaGuidance: true,
+    pluginBudgetSec: 150,
+    mcpBudgetSec: 50,
+    snapshotEnabled: true
+  },
   standard: {
     profile: "standard",
     maxBytes: 16e3,
@@ -8969,6 +8980,7 @@ function parseProfileName(raw) {
   if (typeof raw !== "string") return null;
   const v = raw.trim().toLowerCase();
   if (v === "ollama-64k" || v === "ollama64k" || v === "ollama") return "ollama-64k";
+  if (v === "ollama-96k" || v === "ollama96k") return "ollama-96k";
   if (v === "standard" || v === "default" || v === "cloud") return "standard";
   return null;
 }
@@ -10685,7 +10697,7 @@ function buildToolDefinitions(opts) {
 }
 
 // src/mcp-server-core.ts
-var SERVER_VERSION = "0.1.0";
+var SERVER_VERSION = "0.1.1";
 var DEFAULT_PLUGIN_ROOT = path7.resolve(
   path7.dirname(fileURLToPath2(import.meta.url)),
   ".."
@@ -10707,7 +10719,7 @@ function parseMcpServerCliArgs(argv, env = process.env) {
       if (!parsed) {
         return {
           ok: false,
-          error: `Invalid --profile value ${JSON.stringify(rawValue)} (expected: ollama-64k | standard).`
+          error: `Invalid --profile value ${JSON.stringify(rawValue)} (expected: ollama-64k | ollama-96k | standard).`
         };
       }
       profile = parsed;
@@ -10788,11 +10800,11 @@ function printMcpServerHelp() {
       "cline-fast MCP stdio server",
       "",
       "Usage:",
-      "  cline-fast-mcp [--profile <ollama-64k|standard>] [--tools <list>] [--schema-compat <standard|minimal>] [--max-bytes <N>]",
+      "  cline-fast-mcp [--profile <ollama-64k|ollama-96k|standard>] [--tools <list>] [--schema-compat <standard|minimal>] [--max-bytes <N>]",
       "  cline-fast-mcp --cli <search|outline|slice|edit|check> [args...]",
       "",
       "Options:",
-      "  --profile <name>               Preset profile (ollama-64k | standard; env: CLINE_FAST_PROFILE)",
+      "  --profile <name>               Preset profile (ollama-64k | ollama-96k | standard; env: CLINE_FAST_PROFILE)",
       `  --tools <list>                 Comma-separated subset (${ALL_TOOLS.join(", ")}; env: CLINE_FAST_TOOLS)`,
       "  --schema-compat <mode>         Schema subset (standard | minimal; env: CLINE_FAST_SCHEMA_COMPAT)",
       "  --max-bytes <N>                Inline UTF-8 output ceiling (1000..32000; env: CLINE_FAST_MAX_BYTES)",

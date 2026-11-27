@@ -14,7 +14,7 @@ export const ALL_TOOLS = [
 export type ClineFastToolName = (typeof ALL_TOOLS)[number];
 const ALL_TOOL_SET = new Set<string>(ALL_TOOLS);
 
-export type ClineFastProfileName = "ollama-64k" | "standard";
+export type ClineFastProfileName = "ollama-64k" | "ollama-96k" | "standard";
 export type SchemaCompatMode = "standard" | "minimal";
 
 export interface ProfileDefaults {
@@ -34,6 +34,17 @@ export const PROFILE_DEFAULTS: Record<ClineFastProfileName, ProfileDefaults> = {
     profile: "ollama-64k",
     maxBytes: 8_000,
     maxSnapshotBytes: 1_200,
+    schemaCompat: "minimal",
+    compactRules: true,
+    includeOllamaGuidance: true,
+    pluginBudgetSec: 150,
+    mcpBudgetSec: 50,
+    snapshotEnabled: true,
+  },
+  "ollama-96k": {
+    profile: "ollama-96k",
+    maxBytes: 12_000,
+    maxSnapshotBytes: 1_400,
     schemaCompat: "minimal",
     compactRules: true,
     includeOllamaGuidance: true,
@@ -102,6 +113,7 @@ export function parseProfileName(raw: unknown): ClineFastProfileName | null {
   if (typeof raw !== "string") return null;
   const v = raw.trim().toLowerCase();
   if (v === "ollama-64k" || v === "ollama64k" || v === "ollama") return "ollama-64k";
+  if (v === "ollama-96k" || v === "ollama96k") return "ollama-96k";
   if (v === "standard" || v === "default" || v === "cloud") return "standard";
   return null;
 }

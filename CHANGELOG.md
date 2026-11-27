@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.1.1
+
+- **`ollama-96k` Profile**: added preset (`maxBytes=12000`, `maxSnapshotBytes=1400`, `schemaCompat="minimal"`, `compactRules=true`, `includeOllamaGuidance=true`) for 96K local Ollama models alongside `ollama-64k` and `standard`. Fixed `scripts/install.mjs config --profile` switching so preset `maxBytes`/`schemaCompat` update reliably when changing profiles.
+- **Anti-Re-Read & Outline-First Routing Rules**: added explicit guidance to outline `>300`-line files before targeted `<=150`-line reads and persist key findings to a scratch note file during long audits to avoid repeated full-file reads after context compaction.
+- **Benchmark Diagnostics**: added `outputCutoffs`, `compactionDrops` (`>10K` input-token drops across consecutive assistant turns), and `duplicateFileReads` (with top repeated file path) to `dist/benchmark.mjs`.
+
 ## v0.1.0
 
 Initial release of `cline-fast` (port of `INK-Q/agy-fast` v0.3.2 for Cline Desktop and Cline CLI):

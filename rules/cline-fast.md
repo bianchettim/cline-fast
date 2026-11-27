@@ -11,6 +11,7 @@ Prefer batching with `cline-fast` tools to minimize LLM round-trips and protect 
 
 ## Context & Latency Hygiene
 1. **One batched call per phase**: combine related searches into 1 `batch_search`, related edits into 1 `apply_edits`, and independent checks into 1 `run_checks`.
-2. **Never read whole large files blindly**: outline with `quick_outline` first, then read exact ranges with `read_files(start_line, end_line)`.
-3. **Use the workspace snapshot**: check the `[cline-fast workspace snapshot]` when present before running directory listings or `git status`.
-4. **Local 64K / single-slot GPU hygiene**: avoid `spawn_agent` or teams for routine searches/edits (serializes GPU and evicts parent KV cache); batch locally instead to delay context compaction.
+2. **Outline before reading large files**: call `quick_outline` on files >300 lines, then read only targeted slices (`<=150` lines per call) with `read_files(start_line, end_line)`.
+3. **Do not re-read unchanged files across turns**: reuse facts you already inspected; during long audits or refactors, write key findings and line numbers to a scratch note file so context compaction does not trigger repeated full-file reads.
+4. **Use the workspace snapshot**: check the `[cline-fast workspace snapshot]` when present before running directory listings or `git status`.
+5. **Local Ollama / single-slot GPU hygiene**: avoid `spawn_agent` or teams for routine searches/edits (serializes GPU and evicts parent KV cache); batch locally instead to delay context compaction.

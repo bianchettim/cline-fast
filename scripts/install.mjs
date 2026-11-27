@@ -209,8 +209,8 @@ function parseArgs(argv) {
       opts.modeExplicit = true;
     } else if (a === "--profile" || a.startsWith("--profile=")) {
       const val = (a.startsWith("--profile=") ? a.slice(10) : nextVal("--profile")).toLowerCase();
-      if (!["ollama-64k", "standard"].includes(val)) {
-        throw new Error(`Invalid --profile '${val}' (expected: ollama-64k | standard).`);
+      if (!["ollama-64k", "ollama-96k", "standard"].includes(val)) {
+        throw new Error(`Invalid --profile '${val}' (expected: ollama-64k | ollama-96k | standard).`);
       }
       opts.profile = val;
       opts.profileExplicit = true;
@@ -284,7 +284,7 @@ function printHelp() {
       "",
       "Options:",
       "  --mode <plugin|mcp|both>        Integration mode (default: plugin)",
-      "  --profile <ollama-64k|standard> Preset profile (default: ollama-64k)",
+      "  --profile <ollama-64k|ollama-96k|standard> Preset profile (default: ollama-64k)",
       "  --project <dir>                 Install into <dir>/.cline/plugins/cline-fast",
       "  --tools <list|all>              Comma-separated tool subset or 'all'",
       "  --schema-compat <standard|min>  JSON Schema profile",
@@ -355,8 +355,11 @@ function updateUserProfileConfig(opts, env = process.env) {
   if (!hasExisting || opts.profileExplicit) {
     next.profile = opts.profile;
     if (opts.profile === "ollama-64k") {
-      if (opts.maxBytes === null && !hasExisting) next.maxBytes = 8000;
-      if (opts.schemaCompat === null && !hasExisting) next.schemaCompat = "minimal";
+      if (opts.maxBytes === null) next.maxBytes = 8000;
+      if (opts.schemaCompat === null) next.schemaCompat = "minimal";
+    } else if (opts.profile === "ollama-96k") {
+      if (opts.maxBytes === null) next.maxBytes = 12000;
+      if (opts.schemaCompat === null) next.schemaCompat = "minimal";
     } else {
       if (opts.maxBytes === null) next.maxBytes = 16000;
       if (opts.schemaCompat === null) next.schemaCompat = "standard";
@@ -527,7 +530,7 @@ async function verifyMcpServerLive(pluginRoot, env = process.env) {
         params: {
           protocolVersion: "2024-11-05",
           capabilities: {},
-          clientInfo: { name: "cline-fast-doctor", version: "0.1.0" },
+          clientInfo: { name: "cline-fast-doctor", version: "0.1.1" },
         },
       },
       { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },

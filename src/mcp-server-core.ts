@@ -25,7 +25,7 @@ import {
   type SchemaCompatMode,
 } from "./utils/profile.js";
 
-const SERVER_VERSION = "0.1.0";
+const SERVER_VERSION = "0.1.1";
 const DEFAULT_PLUGIN_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "..",
@@ -78,7 +78,7 @@ export function parseMcpServerCliArgs(
       if (!parsed) {
         return {
           ok: false,
-          error: `Invalid --profile value ${JSON.stringify(rawValue)} (expected: ollama-64k | standard).`,
+          error: `Invalid --profile value ${JSON.stringify(rawValue)} (expected: ollama-64k | ollama-96k | standard).`,
         };
       }
       profile = parsed;
@@ -166,11 +166,11 @@ export function printMcpServerHelp(): void {
       "cline-fast MCP stdio server",
       "",
       "Usage:",
-      "  cline-fast-mcp [--profile <ollama-64k|standard>] [--tools <list>] [--schema-compat <standard|minimal>] [--max-bytes <N>]",
+      "  cline-fast-mcp [--profile <ollama-64k|ollama-96k|standard>] [--tools <list>] [--schema-compat <standard|minimal>] [--max-bytes <N>]",
       "  cline-fast-mcp --cli <search|outline|slice|edit|check> [args...]",
       "",
       "Options:",
-      "  --profile <name>               Preset profile (ollama-64k | standard; env: CLINE_FAST_PROFILE)",
+      "  --profile <name>               Preset profile (ollama-64k | ollama-96k | standard; env: CLINE_FAST_PROFILE)",
       `  --tools <list>                 Comma-separated subset (${ALL_TOOLS.join(", ")}; env: CLINE_FAST_TOOLS)`,
       "  --schema-compat <mode>         Schema subset (standard | minimal; env: CLINE_FAST_SCHEMA_COMPAT)",
       "  --max-bytes <N>                Inline UTF-8 output ceiling (1000..32000; env: CLINE_FAST_MAX_BYTES)",

@@ -106,6 +106,7 @@ describe("ClineCore native plugin (cline-fast)", () => {
     assert.equal(rules.length, 1);
     assert.equal(rules[0]!.id, "cline-fast-routing");
     assert.match(rules[0]!.content, /# cline-fast Routing Rules/);
+    assert.match(rules[0]!.content, /Do not re-read unchanged files/);
     assert.match(rules[0]!.content, /OLLAMA|single-slot GPU/i);
     assert.match(rules[0]!.content, /\[cline-fast workspace snapshot\] Workspace:/);
     assert.match(rules[0]!.content, /alphaHello|package\.json/);
@@ -265,5 +266,44 @@ describe("ClineCore native plugin (cline-fast)", () => {
     assert.ok(elapsed < 4000, `Expected quick abort (<4s), took ${elapsed}ms`);
     assert.equal(typeof out, "string");
     assert.match(out as string, /0\/1 passed/);
+  });
+
+  it("applies ollama-96k profile limits and Local 96K routing guidance", async () => {
+    await fs.writeFile(
+      path.join(fakeHome, ".cline", "data", "settings", "cline-fast.json"),
+      JSON.stringify({ profile: "ollama-96k" }),
+      "utf8",
+    );
+
+    const tools: AgentTool[] = [];
+    const rules: Array<{ id: string; content: string }> = [];
+    const commands: Array<{ name: string; description: string; handler: (i: string) => unknown }> = [];
+
+    const plugin = createClineFastPlugin({
+      env: { HOME: fakeHome, USERPROFILE: fakeHome },
+      pluginDir: process.cwd(),
+      enableUpdater: false,
+    });
+
+    await plugin.setup(
+      {
+        registerTool: (t) => tools.push(t),
+        registerRule: (r) => rules.push(r),
+        registerCommand: (c) => commands.push(c),
+      },
+      { session: { sessionId: "sess-96k" }, workspaceInfo: { rootPath: wsDir } },
+    );
+
+    const schemaJson = JSON.stringify(tools.find((t) => t.name === "batch_search")!.inputSchema);
+    assert.ok(!schemaJson.includes('"minItems"'));
+    assert.match(rules[0]!.content, /Local 96K \/ single-slot GPU hygiene/);
+    assert.match(rules[0]!.content, /<=150/);
+    assert.match(rules[0]!.content, /Do not re-read unchanged files/);
+
+    const statusOut = (await commands.find((c) => c.name === "fast-status")!.handler("")) as {
+      reply: string;
+    };
+    assert.match(statusOut.reply, /profile: ollama-96k/);
+    assert.match(statusOut.reply, /maxBytes=12000, snapshotMaxBytes=1400, schemaCompat=minimal/);
   });
 });

@@ -75,6 +75,48 @@ describe("Cline session benchmark analyzer", () => {
               { type: "tool_use", name: "editor", input: { path: "src/a.ts" } },
             ],
           },
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: "Your previous response was cut off because it reached the model's output-token limit before finishing.",
+              },
+            ],
+          },
+          {
+            role: "assistant",
+            metrics: { inputTokens: 20000, outputTokens: 150, cacheReadTokens: 1000 },
+            content: [
+              {
+                type: "tool_use",
+                name: "read_files",
+                input: { files: [{ path: "src/big.py", start_line: 1, end_line: 200 }] },
+              },
+            ],
+          },
+          {
+            role: "assistant",
+            metrics: { inputTokens: 22000, outputTokens: 140, cacheReadTokens: 2000 },
+            content: [
+              {
+                type: "tool_use",
+                name: "read_files",
+                input: { files: [{ path: "src/big.py", start_line: 1, end_line: 200 }] },
+              },
+            ],
+          },
+          {
+            role: "assistant",
+            metrics: { inputTokens: 24000, outputTokens: 130, cacheReadTokens: 3000 },
+            content: [
+              {
+                type: "tool_use",
+                name: "read_files",
+                input: { files: [{ path: "src/big.py", start_line: 1, end_line: 200 }] },
+              },
+            ],
+          },
         ],
       }),
       "utf8",
@@ -172,16 +214,32 @@ describe("Cline session benchmark analyzer", () => {
     assert.equal(split.withoutClineFast.sessions, 1);
     assert.equal(split.withoutClineFast.readonlyShellCmds, 1);
     assert.equal(split.withoutClineFast.sameFileConsecutiveEdits, 1);
+    assert.equal(split.withoutClineFast.outputCutoffs, 1);
+    assert.equal(split.withoutClineFast.compactionDrops, 1);
+    assert.equal(split.withoutClineFast.duplicateFileReads, 2);
+    assert.deepEqual(split.withoutClineFast.topDuplicateFileRead, {
+      path: "src/big.py",
+      reads: 3,
+      excessReads: 2,
+    });
     assert.equal(split.withClineFast.sessions, 1);
     assert.equal(split.withClineFast.logicalActions, 6); // 3 search + (2 edits + 1 verify)
     assert.equal(split.withClineFast.clineFastToolCalls.batch_search, 1);
     assert.equal(split.withClineFast.clineFastToolCalls.apply_edits, 1);
+    assert.equal(split.withClineFast.outputCutoffs, 0);
+    assert.equal(split.withClineFast.compactionDrops, 0);
+    assert.equal(split.withClineFast.duplicateFileReads, 0);
+    assert.equal(split.withClineFast.topDuplicateFileRead, undefined);
     assert.ok(split.withClineFast.kvCacheHitRate > split.withoutClineFast.kvCacheHitRate);
     assert.equal(split.overall.toolDurationsMs?.batch_search?.medianMs, 14);
 
     const report = formatMetricsReport("Overall", split.overall);
     assert.match(report, /KV cache hit=/);
+    assert.match(report, /Diagnostics: output cutoffs=1, compaction drops\(>10K\)=1, duplicate read_files=2 \(top: big\.py x3\)/);
     const cmp = formatCompareReport(split.withoutClineFast, split.withClineFast);
     assert.match(cmp, /Turns \/ 10 actions/);
+    assert.match(cmp, /Output cutoffs:\s+1 -> 0/);
+    assert.match(cmp, /Compaction drops>10K:\s+1 -> 0/);
+    assert.match(cmp, /Duplicate read_files:\s+2 -> 0/);
   });
 });

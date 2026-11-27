@@ -2,7 +2,7 @@
 
 **Latency, Context-Budget & Tool-Call Accelerator for Cline Desktop and Cline CLI**
 
-`cline-fast` is a zero-runtime-dependency port of [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast) tailored for **Cline Desktop**, **Cline CLI**, and local/remote LLM setups (including **64K-context Ollama** servers with `OLLAMA_NUM_PARALLEL=1`).
+`cline-fast` is a zero-runtime-dependency port of [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast) tailored for **Cline Desktop**, **Cline CLI**, and local/remote LLM setups (including **64K / 96K Ollama** servers with `OLLAMA_NUM_PARALLEL=1`).
 
 It consolidates fragmented searches, large-file symbol discovery, multi-file edits, and build/test commands into 5 batched tools — while keeping tool responses compact and injecting a static, KV-cache-friendly workspace snapshot once at session startup.
 
@@ -66,21 +66,22 @@ Or add to `~/.cline/data/settings/cline_mcp_settings.json`:
 
 ---
 
-## Profiles (`ollama-64k` vs `standard`)
+## Profiles (`ollama-64k` vs `ollama-96k` vs `standard`)
 
-`cline-fast` ships with two built-in presets, configurable globally at `~/.cline/data/settings/cline-fast.json` or per-project at `<workspace>/.cline/cline-fast.json`:
+`cline-fast` ships with three built-in presets, configurable globally at `~/.cline/data/settings/cline-fast.json` or per-project at `<workspace>/.cline/cline-fast.json`:
 
-| Setting | `ollama-64k` *(default)* | `standard` |
-| :--- | :--- | :--- |
-| **Inline Output Cap (`maxBytes`)** | `8,000` UTF-8 bytes | `16,000` UTF-8 bytes |
-| **Snapshot Cap (`maxSnapshotBytes`)** | `1,200` bytes | `1,600` bytes |
-| **JSON Schema (`schemaCompat`)** | `minimal` (strips range/length keywords for cleaner local-model tool calling) | `standard` |
-| **Routing Rules (`compactRules`)** | Ultra-compact (~1.2 KB) | Detailed (~1.8 KB) |
-| **Single-Slot GPU Guidance** | Warns against `spawn_agent` for routine lookups (`OLLAMA_NUM_PARALLEL=1`) | Disabled |
+| Setting | `ollama-64k` *(default)* | `ollama-96k` | `standard` |
+| :--- | :--- | :--- | :--- |
+| **Inline Output Cap (`maxBytes`)** | `8,000` UTF-8 bytes | `12,000` UTF-8 bytes | `16,000` UTF-8 bytes |
+| **Snapshot Cap (`maxSnapshotBytes`)** | `1,200` bytes | `1,400` bytes | `1,600` bytes |
+| **JSON Schema (`schemaCompat`)** | `minimal` (strips range/length keywords for cleaner local-model tool calling) | `minimal` | `standard` |
+| **Routing Rules (`compactRules`)** | Ultra-compact | Ultra-compact | Detailed |
+| **Single-Slot GPU Guidance** | Warns against `spawn_agent` for routine lookups (`OLLAMA_NUM_PARALLEL=1`) | Warns against `spawn_agent` for routine lookups | Disabled |
 
 Switch profiles anytime:
 
 ```bash
+node scripts/install.mjs config --profile ollama-96k
 node scripts/install.mjs config --profile standard
 node scripts/install.mjs config --profile ollama-64k
 ```
@@ -112,7 +113,7 @@ node dist/benchmark.mjs analyze --local --split-usage
 node dist/benchmark.mjs compare --before ~/.cline/data/sessions/session_A --after ~/.cline/data/sessions/session_B
 ```
 
-Tracks `turns / 10 actions`, `singleToolRatio`, batching factor, **Ollama KV-cache hit rate** (`cacheReadTokens / inputTokens`), context saturation (`>=48K` turns), compaction counts, and per-tool byte footprint.
+Tracks `turns / 10 actions`, `singleToolRatio`, batching factor, **Ollama KV-cache hit rate** (`cacheReadTokens / inputTokens`), context saturation (`>=48K` turns), compaction counts & drops (`>10K`), output-token cutoffs, duplicate `read_files` tracking, and per-tool byte footprint.
 
 ---
 

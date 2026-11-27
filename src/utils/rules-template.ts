@@ -21,12 +21,14 @@ export function renderRoutingRules(
       "",
       "## Context & Latency Hygiene",
       "1. **One batched call per phase**: combine related searches into 1 `batch_search`, related edits into 1 `apply_edits`, and independent checks into 1 `run_checks`.",
-      "2. **Never read whole large files blindly**: outline with `quick_outline` first, then read exact ranges with `read_files(start_line, end_line)`.",
-      "3. **Use the workspace snapshot**: check the `[cline-fast workspace snapshot]` below before running directory listings or `git status`.",
+      "2. **Outline before reading large files**: call `quick_outline` on files >300 lines, then read only targeted slices (`<=150` lines per call) with `read_files(start_line, end_line)`.",
+      "3. **Do not re-read unchanged files across turns**: reuse facts you already inspected; during long audits or refactors, write key findings and line numbers to a scratch note file so context compaction does not trigger repeated full-file reads.",
+      "4. **Use the workspace snapshot**: check the `[cline-fast workspace snapshot]` below before running directory listings or `git status`.",
     ];
     if (config.includeOllamaGuidance) {
+      const ctxLabel = config.profile === "ollama-96k" ? "Local 96K" : "Local 64K";
       lines.push(
-        "4. **Local 64K / single-slot GPU hygiene**: avoid `spawn_agent` or teams for routine searches/edits (serializes GPU and evicts parent KV cache); batch locally instead to delay context compaction.",
+        `5. **${ctxLabel} / single-slot GPU hygiene**: avoid \`spawn_agent\` or teams for routine searches/edits (serializes GPU and evicts parent KV cache); batch locally instead to delay context compaction.`,
       );
     }
     return lines.join("\n");
@@ -47,13 +49,14 @@ export function renderRoutingRules(
     "",
     "## Guidelines",
     "1. Pack independent searches into one `batch_search` call (use `outputMode: \"files_with_matches\"` or `\"count\"` for broad scans).",
-    "2. Outline large files with `quick_outline` first, then read specific symbol ranges with `read_files(start_line, end_line)`.",
-    "3. Check the `[cline-fast workspace snapshot]` before running `ls` or `git status`.",
-    "4. Keep `run_checks` in `compact` mode for pass/fail loops; switch to `full` only when passing stdout is required.",
+    "2. Outline large files (>300 lines) with `quick_outline` first, then read specific slices (`<=150` lines per call) with `read_files(start_line, end_line)`.",
+    "3. Do not re-read unchanged files across turns: reuse facts you already inspected, and write intermediate findings/line numbers to a scratch note file during long audits so compaction does not cause repeated reads.",
+    "4. Check the `[cline-fast workspace snapshot]` before running `ls` or `git status`.",
+    "5. Keep `run_checks` in `compact` mode for pass/fail loops; switch to `full` only when passing stdout is required.",
   ];
   if (config.includeOllamaGuidance) {
     lines.push(
-      "5. On single-slot local Ollama servers (`OLLAMA_NUM_PARALLEL=1`), avoid `spawn_agent` for routine lookups or small edits since it serializes inference and evicts the parent KV cache.",
+      "6. On single-slot local Ollama servers (`OLLAMA_NUM_PARALLEL=1`), avoid `spawn_agent` for routine lookups or small edits since it serializes inference and evicts the parent KV cache.",
     );
   }
   return lines.join("\n");
