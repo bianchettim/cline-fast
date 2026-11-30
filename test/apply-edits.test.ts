@@ -410,6 +410,7 @@ describe("apply_edits", () => {
     });
     assert.equal(partial.isError, true);
     assert.match(partial.text, /Partial edit applied \(1\/2 file\(s\) written; 1 file\(s\) failed/);
+    assert.match(partial.text, /retry all intended edits for these failed files/);
     assert.match(partial.text, /be-ok\.java: updated/);
     assert.match(partial.text, /Closest match near line 3/);
     assert.match(partial.text, /Verify skipped/);
@@ -438,7 +439,7 @@ describe("apply_edits", () => {
           hunks: [
             {
               startLine: 1,
-              endLine: 40,
+              endLine: 30,
               target: "function targetBlock() {\n  const answer = 42;",
               replacement: "function targetBlock() {\n  const answer = 99;",
             },
@@ -448,6 +449,7 @@ describe("apply_edits", () => {
     });
     assert.equal(driftRes.isError, true);
     assert.match(driftRes.text, /Exact match found outside range at L86-L87/);
+    assert.match(driftRes.text, /use startLine: 86, endLine: 87 or omit both bounds/i);
 
     // 2. Wide range (>26 lines) mismatch uses closest-region snippet instead of dumping 85 lines
     const wideRes = await runApplyEdits({
@@ -990,6 +992,8 @@ describe("apply_edits", () => {
       "const blockA = 1;", // L20
       "const blockB = 2;", // L21
       "const blockC = 3;", // L22
+      ...Array.from({ length: 40 }, (_, i) => `const farPad_${i + 1} = ${i + 1};`),
+      "const far_single_1 = 1;", // L63 (distance 58 > 50 from L1-L5)
     ];
     await fs.writeFile(rangeFile, lines.join("\n") + "\n", "utf8");
 
@@ -1034,7 +1038,7 @@ describe("apply_edits", () => {
     assert.match(multiWithNl.text, /Exact match found outside range at L10-L12, L20-L22 —/);
     assert.doesNotMatch(multiWithNl.text, /L10-L13/);
 
-    // 3. Single-line target WITHOUT trailing newline -> L10 (NOT L10-L10)
+    // 3. Single-line target WITHOUT trailing newline beyond drift window -> L63 (NOT L63-L63)
     const singleNoNl = await runApplyEdits({
       cwd: tmpDir,
       edits: [
@@ -1044,18 +1048,18 @@ describe("apply_edits", () => {
             {
               startLine: 1,
               endLine: 5,
-              target: "const mid_1 = 1;",
-              replacement: "const mid_1 = 99;",
+              target: "const far_single_1 = 1;",
+              replacement: "const far_single_1 = 99;",
             },
           ],
         },
       ],
     });
     assert.equal(singleNoNl.isError, true);
-    assert.match(singleNoNl.text, /Exact match found outside range at L13 —/);
-    assert.doesNotMatch(singleNoNl.text, /L13-L13/);
+    assert.match(singleNoNl.text, /Exact match found outside range at L63 —/);
+    assert.doesNotMatch(singleNoNl.text, /L63-L63/);
 
-    // 4. Single-line target WITH trailing newline -> L13 (NOT L13-L14)
+    // 4. Single-line target WITH trailing newline beyond drift window -> L63 (NOT L63-L64)
     const singleWithNl = await runApplyEdits({
       cwd: tmpDir,
       edits: [
@@ -1065,16 +1069,16 @@ describe("apply_edits", () => {
             {
               startLine: 1,
               endLine: 5,
-              target: "const mid_1 = 1;\n",
-              replacement: "const mid_1 = 99;\n",
+              target: "const far_single_1 = 1;\n",
+              replacement: "const far_single_1 = 99;\n",
             },
           ],
         },
       ],
     });
     assert.equal(singleWithNl.isError, true);
-    assert.match(singleWithNl.text, /Exact match found outside range at L13 —/);
-    assert.doesNotMatch(singleWithNl.text, /L13-L14/);
+    assert.match(singleWithNl.text, /Exact match found outside range at L63 —/);
+    assert.doesNotMatch(singleWithNl.text, /L63-L64/);
 
     // 5. Ambiguous multi-line match without startLine/endLine reports full ranges
     const ambigMulti = await runApplyEdits({
@@ -1119,7 +1123,7 @@ describe("apply_edits", () => {
     const failRel = `${longSegment}/failing_target_component.ts`;
     const failAbs = path.join(batchDir, failRel);
     const failLines = [
-      ...Array.from({ length: 30 }, (_, i) => `const header_${i + 1} = ${i + 1};`),
+      ...Array.from({ length: 65 }, (_, i) => `const header_${i + 1} = ${i + 1};`),
       "export function criticalWidget() {",
       "  const mode = 'production';",
       "  return mode;",
@@ -1151,13 +1155,13 @@ describe("apply_edits", () => {
       `Expected <= 8800 bytes, got ${Buffer.byteLength(res.text, "utf8")}`,
     );
     assert.match(res.text, /Partial edit applied \(48\/49 file\(s\) written; 1 file\(s\) failed/);
-    assert.match(res.text, /Failed \(retry ONLY these failed file\(s\); do NOT re-send applied files\):/);
-    assert.match(res.text, /Exact match found outside range at L31-L34/);
+    assert.match(res.text, /Failed \(retry all intended edits for these failed files; skip applied files\):/);
+    assert.match(res.text, /Exact match found outside range at L66-L69/);
     assert.match(res.text, /\.\.\. \(\+\d+ more applied file\(s\) omitted; total 48 written\)/);
     assert.match(res.text, /Verify skipped/);
     assert.doesNotMatch(res.text, /SHOULD_NOT_RUN/);
 
-    const failedIdx = res.text.indexOf("Failed (retry ONLY these failed file(s)");
+    const failedIdx = res.text.indexOf("Failed (retry all intended edits");
     const appliedIdx = res.text.indexOf("\nApplied:");
     assert.ok(failedIdx > 0, "Expected Failed section");
     assert.ok(appliedIdx > failedIdx, `Expected Failed (${failedIdx}) before Applied (${appliedIdx})`);
@@ -2109,5 +2113,344 @@ describe("apply_edits", () => {
     assert.equal(wrongHunkKeys.isError, true);
     assert.match(wrongHunkKeys.text, /'target' must be a non-empty string/);
     assert.match(wrongHunkKeys.text, /\nExample: \{"edits":/);
+  });
+
+  it("emits compact +-2-line unified diff when diff=true and prioritizes verify/summary within budget", async () => {
+    const diffDir = await fs.mkdtemp(path.join(os.tmpdir(), "cline-fast-diff-"));
+    try {
+      const sampleFile = path.join(diffDir, "mod.ts");
+      const lines = Array.from({ length: 14 }, (_, i) => `const line${i + 1} = ${i + 1};`);
+      await fs.writeFile(sampleFile, `${lines.join("\n")}\n`, "utf8");
+
+      // 1. Default (diff omitted) does NOT emit unified diff hunks
+      const noDiffRes = await runApplyEdits({
+        cwd: diffDir,
+        dryRun: true,
+        edits: [
+          {
+            path: "mod.ts",
+            hunks: [{ target: "const line4 = 4;", replacement: "const line4 = 40;" }],
+          },
+        ],
+      });
+      assert.equal(noDiffRes.isError, false);
+      assert.doesNotMatch(noDiffRes.text, /@@/);
+
+      // 2. dryRun + diff=true previews compact +-2-line diff with split hunks
+      const dryDiffRes = await runApplyEdits({
+        cwd: diffDir,
+        dryRun: true,
+        diff: true,
+        edits: [
+          {
+            path: "mod.ts",
+            hunks: [
+              {
+                target: "const line3 = 3;\nconst line4 = 4;\nconst line5 = 5;",
+                replacement: "const line3 = 3;\nconst line4 = 40;\nconst line5 = 5;",
+              },
+              {
+                target: "const line12 = 12;",
+                replacement: "const line12 = 120;",
+              },
+            ],
+          },
+        ],
+      });
+      assert.equal(dryDiffRes.isError, false, dryDiffRes.text);
+      assert.match(dryDiffRes.text, /--- a\/mod\.ts\n\+\+\+ b\/mod\.ts/);
+      assert.match(dryDiffRes.text, /@@ -2,5 \+2,5 @@\n const line2 = 2;\n const line3 = 3;\n-const line4 = 4;\n\+const line4 = 40;\n const line5 = 5;\n const line6 = 6;/);
+      assert.match(dryDiffRes.text, /@@ -10,5 \+10,5 @@\n const line10 = 10;\n const line11 = 11;\n-const line12 = 12;\n\+const line12 = 120;\n const line13 = 13;\n const line14 = 14;/);
+
+      // 3. diff=true with passing verify appends compact diff
+      const passVerifyDiff = await runApplyEdits({
+        cwd: diffDir,
+        diff: true,
+        edits: [
+          {
+            path: "mod.ts",
+            hunks: [{ target: "const line4 = 4;", replacement: "const line4 = 40;" }],
+          },
+        ],
+        verify: `${JSON.stringify(process.execPath)} -e "console.log('verify ok')"`,
+      });
+      assert.equal(passVerifyDiff.isError, false);
+      assert.match(passVerifyDiff.text, /Verify \[PASS in \d+ms\]/);
+      assert.match(passVerifyDiff.text, /@@ -2,5 \+2,5 @@/);
+      assert.ok(Buffer.byteLength(passVerifyDiff.text, "utf8") <= 8800);
+
+      // 4. diff=true with FAILING verify degrades diff to line stats
+      const failVerifyDiff = await runApplyEdits({
+        cwd: diffDir,
+        diff: true,
+        edits: [
+          {
+            path: "mod.ts",
+            hunks: [{ target: "const line12 = 12;", replacement: "const line12 = 999;" }],
+          },
+        ],
+        verify: `${JSON.stringify(process.execPath)} -e "console.error('Error: FAIL_DIAGNOSTIC'); process.exit(1)"`,
+      });
+      assert.equal(failVerifyDiff.isError, false);
+      assert.match(failVerifyDiff.text, /lines \+0/);
+      assert.match(failVerifyDiff.text, /Verify \[FAIL/);
+      assert.match(failVerifyDiff.text, /FAIL_DIAGNOSTIC/);
+      assert.doesNotMatch(failVerifyDiff.text, /@@/);
+
+      // 5. Large oversized diff respects maxBytes ceiling and keeps line stats
+      const bigContent = Array.from({ length: 150 }, (_, i) => `export const item${i} = "${"v".repeat(70)}";`).join("\n") + "\n";
+      await fs.writeFile(path.join(diffDir, "big.ts"), bigContent, "utf8");
+      const bulkDiffRes = await runApplyEdits({
+        cwd: diffDir,
+        diff: true,
+        edits: [
+          {
+            path: "big.ts",
+            hunks: Array.from({ length: 25 }, (_, i) => ({
+              target: `export const item${i * 5} = "${"v".repeat(70)}";`,
+              replacement: `export const item${i * 5} = "${"w".repeat(70)}";`,
+            })),
+          },
+          {
+            path: "created.ts",
+            create: "export const created = true;\n",
+          },
+        ],
+      });
+      assert.equal(bulkDiffRes.isError, false);
+      assert.ok(Buffer.byteLength(bulkDiffRes.text, "utf8") <= 8000);
+      assert.match(bulkDiffRes.text, /- big\.ts: updated \(25 matches\), lines \+0/);
+      assert.match(bulkDiffRes.text, /- created\.ts: created, lines \+1/);
+      assert.match(bulkDiffRes.text, /diff truncated to fit 8000B budget/);
+
+      // 6. Empty-replacement newline deletions joining two lines emit accurate diff
+      const joinFile = path.join(diffDir, "join.txt");
+      await fs.writeFile(joinFile, "line1\nline2\nline3\nline4\n", "utf8");
+      const joinPrefixRes = await runApplyEdits({
+        cwd: diffDir,
+        dryRun: true,
+        diff: true,
+        edits: [
+          {
+            path: "join.txt",
+            hunks: [
+              { target: "1\n", replacement: "" },
+              { target: "line4", replacement: "line4x" },
+            ],
+          },
+        ],
+      });
+      assert.equal(joinPrefixRes.isError, false, joinPrefixRes.text);
+      assert.match(
+        joinPrefixRes.text,
+        /@@ -1,4 \+1,3 @@\n-line1\n-line2\n\+lineline2\n line3\n-line4\n\+line4x/,
+      );
+
+      // 7. create+overwrite with trailing-newline-only change emits trailing-newline diff
+      await fs.writeFile(path.join(diffDir, "nl.txt"), "hello\n", "utf8");
+      const nlRes = await runApplyEdits({
+        cwd: diffDir,
+        dryRun: true,
+        diff: true,
+        edits: [{ path: "nl.txt", create: "hello", overwrite: true }],
+      });
+      assert.equal(nlRes.isError, false, nlRes.text);
+      assert.match(nlRes.text, /\\ trailing newline removed/);
+
+      // 8. Non-boolean diff fails validation cleanly
+      const badDiffFlag = await runApplyEdits({
+        cwd: diffDir,
+        diff: "yes" as unknown as boolean,
+        edits: [{ path: "mod.ts", hunks: [{ target: "line1", replacement: "line1" }] }],
+      });
+      assert.equal(badDiffFlag.isError, true);
+      assert.match(badDiffFlag.text, /'diff' must be a boolean/);
+      assert.match(badDiffFlag.text, /\nExample: \{"edits":/);
+    } finally {
+      await fs.rm(diffDir, { recursive: true, force: true });
+    }
+  });
+
+  it("auto-recovers unique small drifts (<=50 lines), handles 0-byte files, inverted ranges, and whitespace-only verify", async () => {
+    const driftDir = await fs.mkdtemp(path.join(os.tmpdir(), "cline-fast-auto-drift-"));
+    try {
+      const f = path.join(driftDir, "service.ts");
+      const lines = [
+        ...Array.from({ length: 12 }, (_, i) => `const header_${i + 1} = ${i + 1};`),
+        "export function alpha() {",
+        "  return 'alpha_v1';",
+        "}",
+        ...Array.from({ length: 10 }, (_, i) => `const gap_${i + 1} = ${i + 1};`),
+        "const dup = 'same';",
+        "const dup = 'same';",
+        ...Array.from({ length: 20 }, (_, i) => `const mid_${i + 1} = ${i + 1};`),
+        "export function beta() {",
+        "  return 'beta_v1';",
+        "}",
+        ...Array.from({ length: 50 }, (_, i) => `const tail_${i + 1} = ${i + 1};`),
+        "export function farAway() {",
+        "  return 'far_v1';",
+        "}",
+      ];
+      await fs.writeFile(f, lines.join("\n") + "\n", "utf8");
+
+      // 1. Unique drift <= 50 lines auto-recovers with auto-shifted label + diff
+      const okRes = await runApplyEdits({
+        cwd: driftDir,
+        diff: true,
+        edits: [
+          {
+            path: "service.ts",
+            hunks: [
+              {
+                startLine: 13,
+                endLine: 14,
+                target: "export function alpha() {\n  return 'alpha_v1';\n}",
+                replacement: "export function alpha() {\n  return 'alpha_v2';\n}",
+              },
+              {
+                startLine: 5,
+                endLine: 10,
+                target: "export function beta() {\n  return 'beta_v1';\n}",
+                replacement: "export function beta() {\n  return 'beta_v2';\n}",
+              },
+            ],
+          },
+        ],
+      });
+      assert.equal(okRes.isError, false, okRes.text);
+      assert.match(okRes.text, /auto-shifted L13-14->L13-L15, L5-10->L48-L50/);
+      assert.match(okRes.text, /-  return 'beta_v1';\n\+  return 'beta_v2';/);
+
+      // 2. Ambiguous or replaceAll or >50-line drifts do not auto-recover
+      const ambigRes = await runApplyEdits({
+        cwd: driftDir,
+        edits: [
+          {
+            path: "service.ts",
+            hunks: [{ startLine: 1, endLine: 10, target: "const dup = 'same';", replacement: "const dup = 'x';" }],
+          },
+        ],
+      });
+      assert.equal(ambigRes.isError, true);
+      assert.match(ambigRes.text, /Exact match found outside range at L26, L27/);
+
+      const replaceAllRes = await runApplyEdits({
+        cwd: driftDir,
+        edits: [
+          {
+            path: "service.ts",
+            hunks: [
+              {
+                startLine: 1,
+                endLine: 10,
+                replaceAll: true,
+                target: "return 'alpha_v2';",
+                replacement: "return 'alpha_v3';",
+              },
+            ],
+          },
+        ],
+      });
+      assert.equal(replaceAllRes.isError, true);
+      assert.match(replaceAllRes.text, /Exact match found outside range at L14/);
+
+      const boundary51Res = await runApplyEdits({
+        cwd: driftDir,
+        dryRun: true,
+        edits: [
+          {
+            path: "service.ts",
+            hunks: [
+              {
+                startLine: 1,
+                endLine: 50,
+                target: "export function farAway() {\n  return 'far_v1';\n}",
+                replacement: "export function farAway() {\n  return 'far_v2';\n}",
+              },
+            ],
+          },
+        ],
+      });
+      assert.equal(boundary51Res.isError, true);
+      assert.match(boundary51Res.text, /Exact match found outside range at L101-L103/);
+
+      const boundary50Res = await runApplyEdits({
+        cwd: driftDir,
+        dryRun: true,
+        edits: [
+          {
+            path: "service.ts",
+            hunks: [
+              {
+                startLine: 1,
+                endLine: 51,
+                target: "export function farAway() {\n  return 'far_v1';\n}",
+                replacement: "export function farAway() {\n  return 'far_v2';\n}",
+              },
+            ],
+          },
+        ],
+      });
+      assert.equal(boundary50Res.isError, false, boundary50Res.text);
+      assert.match(boundary50Res.text, /auto-shifted L1-51->L101-L103/);
+
+      // 3. Inverted range past EOF rejected before EOF check; omitted endLine past EOF recovers cleanly
+      const shortFile = path.join(driftDir, "short.ts");
+      await fs.writeFile(shortFile, "const s1 = 1;\nconst s2 = 2;\nconst s3 = 3;\n", "utf8");
+      const invertedRes = await runApplyEdits({
+        cwd: driftDir,
+        edits: [{ path: "short.ts", hunks: [{ startLine: 50, endLine: 40, target: "const s2 = 2;", replacement: "const s2 = 99;" }] }],
+      });
+      assert.equal(invertedRes.isError, true);
+      assert.match(invertedRes.text, /Invalid line range: startLine \(50\) > endLine \(40\)/);
+
+      const openEndedRes = await runApplyEdits({
+        cwd: driftDir,
+        edits: [{ path: "short.ts", hunks: [{ startLine: 30, target: "const s2 = 2;", replacement: "const s2 = 22;" }] }],
+      });
+      assert.equal(openEndedRes.isError, false, openEndedRes.text);
+      assert.match(openEndedRes.text, /auto-shifted L30\+->L2/);
+
+      // 4. 0-byte empty file retains line 1, startLine: 2 reports 1 line, trailing LF EOF marker is dropped, and whitespace-only verify skips Verify skipped
+      const zeroFile = path.join(driftDir, "empty.ts");
+      await fs.writeFile(zeroFile, "", "utf8");
+      const zeroL1Res = await runApplyEdits({
+        cwd: driftDir,
+        edits: [{ path: "empty.ts", hunks: [{ startLine: 1, target: "x", replacement: "y" }] }],
+      });
+      assert.equal(zeroL1Res.isError, true);
+      assert.match(zeroL1Res.text, /target text not found within lines 1-1/);
+
+      const zeroL2Res = await runApplyEdits({
+        cwd: driftDir,
+        edits: [{ path: "empty.ts", hunks: [{ startLine: 2, target: "x", replacement: "y" }] }],
+      });
+      assert.equal(zeroL2Res.isError, true);
+      assert.match(zeroL2Res.text, /startLine 2 exceeds file length \(1 line\)/);
+
+      const oneLineFile = path.join(driftDir, "oneline.ts");
+      await fs.writeFile(oneLineFile, "hello\n", "utf8");
+      const oneLineRes = await runApplyEdits({
+        cwd: driftDir,
+        edits: [{ path: "oneline.ts", hunks: [{ startLine: 2, target: "x", replacement: "y" }] }],
+      });
+      assert.equal(oneLineRes.isError, true);
+      assert.match(oneLineRes.text, /startLine 2 exceeds file length \(1 line\)/);
+
+      const wsVerifyPartial = await runApplyEdits({
+        cwd: driftDir,
+        bestEffort: true,
+        verify: "   ",
+        edits: [
+          { path: "short.ts", hunks: [{ target: "const s1 = 1;", replacement: "const s1 = 11;" }] },
+          { path: "short.ts", hunks: [{ target: "missing", replacement: "x" }] },
+        ],
+      });
+      assert.equal(wsVerifyPartial.isError, true);
+      assert.doesNotMatch(wsVerifyPartial.text, /Verify skipped/);
+    } finally {
+      await fs.rm(driftDir, { recursive: true, force: true });
+    }
   });
 });

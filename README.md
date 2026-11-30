@@ -90,11 +90,17 @@ node scripts/install.mjs config --profile ollama-64k
 
 ## The 5 Tools
 
-1. **`batch_search`** — Run up to **20 mixed queries** (`text`, `regex`, `glob`, `fuzzy`, read-only `git`) concurrently in one call.
+1. **`batch_search`** — Run up to **20 mixed queries** (`text`, `regex`, `glob`, `fuzzy`, read-only `git`) concurrently in one call (with automatic spill-on-overflow when results exceed inline `maxBytes`).
 2. **`quick_outline`** — Map `[startLine, endLine]` symbols across up to **40 files** (15 languages/formats: TS/JS, Vue/Svelte/HTML, CSS/SCSS, Python, Go, Rust, Java/Kotlin/C#/C/C++, GDScript, Shell, Markdown, JSON/YAML) before targeted `read_files(start_line, end_line)`.
 3. **`read_slices`** — Combine symbol outlines with small targeted line ranges (`lineRanges: ["src/app.ts:1-60"]`).
-4. **`apply_edits`** — Atomic multi-hunk & multi-file edits (up to **50 files**), optional `bestEffort: true` per-file commits with closest-line hints on mismatch, and inline `verify` command.
-5. **`run_checks`** — Run up to **12 build/lint/test commands** concurrently with `compact` (default, head-tail folded failures) or `full` output.
+4. **`apply_edits`** — Atomic multi-hunk & multi-file edits (up to **50 files**), safe `<=50`-line unique drift auto-recovery, compact `+-2`-line `diff: true` output, optional `bestEffort: true` per-file commits, and inline `verify` (with automatic spill-on-overflow).
+5. **`run_checks`** — Run up to **12 build/lint/test commands** concurrently with `compact` (default, head-tail folded failures) or `full` output and automatic spill-on-overflow (`Full output saved:` footer under `~/.cline/cache/cline-fast/spills/`, disable via `CLINE_FAST_SPILL=0`).
+
+For scripts and subagents, invoke any tool directly via `--cli` (supporting inline `--json`, `--file`/`--from-file <path>`, `--stdin`, and `--diff` on `edit`):
+
+```bash
+node /path/to/cline-fast/dist/mcp-server.mjs --cli --help
+```
 
 ---
 

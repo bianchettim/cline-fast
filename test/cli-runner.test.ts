@@ -143,4 +143,43 @@ describe("cline-fast --cli direct runner", () => {
     });
     assert.equal(code, 1);
   });
+
+  it("supports --from-file/--file with UTF-8 BOM stripping, --diff, search aliases, UTF-16 guard, and Valid flags hint", async () => {
+    const cliDir = await fs.mkdtemp(path.join(os.tmpdir(), "cline-fast-cli-flags-"));
+    try {
+      const target = path.join(cliDir, "sample.ts");
+      await fs.writeFile(target, "export const n = 1;\n", "utf8");
+
+      const bomJsonPath = path.join(cliDir, "edits-bom.json");
+      await fs.writeFile(
+        bomJsonPath,
+        "\uFEFF" + JSON.stringify({ edits: [{ path: "sample.ts", hunks: [{ target: "n = 1;", replacement: "n = 2;" }] }] }),
+        "utf8",
+      );
+      const editRes = await runCliSubprocess(["edit", "--diff", "--from-file", bomJsonPath], { cwd: cliDir });
+      assert.equal(editRes.code, 0, editRes.stderr);
+      assert.match(editRes.stdout, /--- a\/sample\.ts/);
+      assert.match(editRes.stdout, /-export const n = 1;\n\+export const n = 2;/);
+
+      const utf16Path = path.join(cliDir, "utf16.json");
+      await fs.writeFile(utf16Path, Buffer.from([0xff, 0xfe, 0x7b, 0x00, 0x7d, 0x00]));
+      const utf16Res = await runCliSubprocess(["edit", "--file", utf16Path], { cwd: cliDir });
+      assert.equal(utf16Res.code, 1);
+      assert.match(utf16Res.stderr, /UTF-8/);
+
+      const dupRes = await runCliSubprocess(["edit", "--file", bomJsonPath, "--from-file", bomJsonPath], { cwd: cliDir });
+      assert.equal(dupRes.code, 1);
+      assert.match(dupRes.stderr, /Cannot pass '--file'\/'--from-file' more than once/);
+
+      const searchRes = await runCliSubprocess(["search", "-q", "n = 2", "--paths", "sample.ts"], { cwd: cliDir });
+      assert.equal(searchRes.code, 0, searchRes.stderr);
+      assert.match(searchRes.stdout, /sample\.ts/);
+
+      const badFlagRes = await runCliSubprocess(["edit", "--bogus-flag"], { cwd: cliDir });
+      assert.equal(badFlagRes.code, 1);
+      assert.match(badFlagRes.stderr, /Valid flags:/);
+    } finally {
+      await fs.rm(cliDir, { recursive: true, force: true });
+    }
+  });
 });

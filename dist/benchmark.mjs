@@ -277,6 +277,8 @@ function computeMetricsFromSessions(records, toolDurationsMs) {
   let readFilesCalls = 0;
   let searchCodebaseCalls = 0;
   let spawnAgentCalls = 0;
+  let runChecksFullMode = 0;
+  let runChecksSingleCmd = 0;
   let totalInputTokens = 0;
   let totalOutputTokens = 0;
   let totalCacheReadTokens = 0;
@@ -341,6 +343,12 @@ function computeMetricsFromSessions(records, toolDurationsMs) {
           if (CLINE_FAST_CANONICAL_TOOLS.has(name)) {
             sessionUsedClineFast = true;
             clineFastToolCalls[name] = (clineFastToolCalls[name] ?? 0) + 1;
+            if (name === "run_checks") {
+              if (inputObj?.outputMode === "full") runChecksFullMode += 1;
+              if (Array.isArray(inputObj?.commands) && inputObj.commands.length === 1) {
+                runChecksSingleCmd += 1;
+              }
+            }
           }
           if (name === "run_commands") {
             runCommandsCalls += 1;
@@ -430,6 +438,8 @@ function computeMetricsFromSessions(records, toolDurationsMs) {
     searchCodebaseCalls,
     spawnAgentCalls,
     clineFastToolCalls,
+    runChecksFullMode,
+    runChecksSingleCmd,
     totalInputTokens,
     totalOutputTokens,
     totalCacheReadTokens,
@@ -505,7 +515,9 @@ function formatMetricsReport(label, m) {
   const fastEntries = Object.entries(m.clineFastToolCalls);
   if (fastEntries.length > 0) {
     lines.push(
-      `cline-fast calls: ${fastEntries.map(([k, v]) => `${k}=${v}`).join(", ")}`
+      `cline-fast calls: ${fastEntries.map(
+        ([k, v]) => k === "run_checks" ? `${k}=${v} (full=${m.runChecksFullMode}, single-cmd=${m.runChecksSingleCmd})` : `${k}=${v}`
+      ).join(", ")}`
     );
   }
   const topBytes = Object.entries(m.toolResultBytesByTool).sort((a, b) => b[1] - a[1]).slice(0, 6);

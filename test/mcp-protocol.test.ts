@@ -11,6 +11,7 @@ function sendMessages(
   messages: unknown[],
   extraArgs: string[] = [],
   extraEnv: Record<string, string | undefined> = {},
+  spawnCwd?: string,
 ): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const env = { ...process.env, ...extraEnv };
@@ -23,6 +24,7 @@ function sendMessages(
     }
 
     const child = spawn(process.execPath, [MCP_SERVER_SCRIPT, ...extraArgs], {
+      cwd: spawnCwd,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       env,
@@ -185,7 +187,7 @@ describe("cline-fast MCP stdio server", () => {
     assert.ok(JSON.stringify(tools[0]!.inputSchema).includes('"minItems"'));
   });
 
-  it("supports --profile ollama-96k with minimal schema and v0.1.1 serverInfo", async () => {
+  it("supports --profile ollama-96k with minimal schema and v0.2.0 serverInfo", async () => {
     const res = await sendMessages(
       [
         {
@@ -201,10 +203,74 @@ describe("cline-fast MCP stdio server", () => {
     assert.equal(res.code, 0, res.stderr);
     const parsed = res.stdout.trim().split("\n").map((l) => JSON.parse(l));
     const init = parsed.find((m) => m.id === 1);
-    assert.equal(init.result.serverInfo.version, "0.1.1");
+    assert.equal(init.result.serverInfo.version, "0.2.0");
     const list = parsed.find((m) => m.id === 2);
     const tools = list.result.tools as Array<{ name: string; inputSchema: Record<string, unknown> }>;
     assert.equal(tools.length, 5);
     assert.ok(!JSON.stringify(tools[0]!.inputSchema).includes('"minItems"'));
+  });
+
+  it("infers cwd from explicit absolute targets when cwd is omitted (and still rejects relative targets)", async () => {
+    const targetDir = await fs.mkdtemp(path.join(os.tmpdir(), "cline-fast-infer-cwd-"));
+    try {
+      const absFile = path.join(targetDir, "hello.ts");
+      await fs.writeFile(absFile, "export const greeting = 'hi';\n", "utf8");
+
+      const res = await sendMessages(
+        [
+          {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "test", version: "1" } },
+          },
+          {
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: {
+              name: "batch_search",
+              arguments: { queries: [{ type: "text", pattern: "greeting", path: absFile }] },
+            },
+          },
+          {
+            jsonrpc: "2.0",
+            id: 3,
+            method: "tools/call",
+            params: {
+              name: "apply_edits",
+              arguments: { edits: [{ path: absFile, hunks: [{ target: "'hi'", replacement: "'hello'" }] }] },
+            },
+          },
+          {
+            jsonrpc: "2.0",
+            id: 4,
+            method: "tools/call",
+            params: {
+              name: "apply_edits",
+              arguments: { edits: [{ path: "relative-file.ts", create: "x\n" }] },
+            },
+          },
+        ],
+        [],
+        {},
+        os.homedir(),
+      );
+      assert.equal(res.code, 0, res.stderr);
+      const parsed = res.stdout.trim().split("\n").map((l) => JSON.parse(l));
+      const searchReply = parsed.find((m) => m.id === 2);
+      assert.equal(searchReply.result.isError, false, JSON.stringify(searchReply));
+      assert.match(searchReply.result.content[0].text, /greeting/);
+
+      const editReply = parsed.find((m) => m.id === 3);
+      assert.equal(editReply.result.isError, false, JSON.stringify(editReply));
+      assert.equal(await fs.readFile(absFile, "utf8"), "export const greeting = 'hello';\n");
+
+      const relReply = parsed.find((m) => m.id === 4);
+      assert.equal(relReply.result.isError, true);
+      assert.match(relReply.result.content[0].text, /cwd/i);
+    } finally {
+      await fs.rm(targetDir, { recursive: true, force: true });
+    }
   });
 });

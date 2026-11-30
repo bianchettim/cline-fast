@@ -13,6 +13,7 @@ import {
 } from "./tools/read-slices.js";
 import { runChecks, type RunChecksInput } from "./tools/run-checks.js";
 import { buildToolDefinitions } from "./utils/cline-compat.js";
+import { inferCwdFromExplicitAbsoluteTargets } from "./utils/cwd-infer.js";
 import {
   ALL_TOOLS,
   normalizeProvidedTools,
@@ -25,7 +26,7 @@ import {
   type SchemaCompatMode,
 } from "./utils/profile.js";
 
-const SERVER_VERSION = "0.1.1";
+const SERVER_VERSION = "0.2.0";
 const DEFAULT_PLUGIN_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "..",
@@ -303,6 +304,7 @@ export function createClineFastServer(
   const getActiveConfig = () => resolveClineFastConfigSync(defaultCwd, effectiveEnv);
 
   const resolveToolArgs = <T extends { cwd?: string }>(
+    toolName: ClineFastToolName,
     args: Record<string, unknown>,
   ): { ok: true; value: T } | { ok: false; error: string } => {
     if (args.cwd !== undefined && args.cwd !== null && typeof args.cwd !== "string") {
@@ -327,6 +329,13 @@ export function createClineFastServer(
         scriptPluginRoot,
       );
       if (pluginFallbackDir) {
+        const inferred = inferCwdFromExplicitAbsoluteTargets(toolName, args);
+        if (inferred) {
+          return {
+            ok: true,
+            value: { ...args, cwd: inferred } as unknown as T,
+          };
+        }
         return {
           ok: false,
           error: `Error: 'cwd' is required because this host did not report a workspace root via MCP roots/list and the MCP server started inside the plugin directory (${pluginFallbackDir}). Pass the active workspace root explicitly in 'cwd'.`,
@@ -334,6 +343,13 @@ export function createClineFastServer(
       }
       const nonWorkspace = detectNonWorkspaceCwd(env, getProcessCwd());
       if (nonWorkspace) {
+        const inferred = inferCwdFromExplicitAbsoluteTargets(toolName, args);
+        if (inferred) {
+          return {
+            ok: true,
+            value: { ...args, cwd: inferred } as unknown as T,
+          };
+        }
         return {
           ok: false,
           error: `Error: 'cwd' is required because this host did not report a workspace root via MCP roots/list and the MCP server started in ${nonWorkspace.place} (${nonWorkspace.dir}), which is not a workspace. Pass the active workspace root explicitly in 'cwd'.`,
@@ -423,7 +439,7 @@ export function createClineFastServer(
         };
       },
       async (args) => {
-        const resolved = resolveToolArgs<Record<string, unknown>>(args);
+        const resolved = resolveToolArgs<Record<string, unknown>>(initialDef.name, args);
         if (!resolved.ok) return { text: resolved.error, isError: true };
         const cfg = getActiveConfig();
 

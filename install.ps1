@@ -92,23 +92,42 @@ $__cfState = @{ ExitCode = 0 }
     }
   }
 
-  $scriptDir = if (-not [string]::IsNullOrEmpty($ScriptRoot)) { $ScriptRoot } else { (Get-Location).Path }
-  $localPkg = Join-Path $scriptDir "package.json"
-  $localInstaller = Join-Path $scriptDir "scripts\install.mjs"
-
-  if ((Test-Path $localPkg) -and (Test-Path $localInstaller)) {
-    $pkgOk = (& node -e "const fs=require('fs');try{if(JSON.parse(fs.readFileSync(process.argv[1],'utf8')).name!=='cline-fast')process.exit(1)}catch{process.exit(1)}" $localPkg)
-    if ($LASTEXITCODE -eq 0) {
-      Invoke-NodeInstaller -InstallerPath $localInstaller -ForwardArgs $forwardArgs -RunState $State
-      return
+  # In `irm ... | iex`, $ScriptRoot is empty. Never infer a local plugin from the
+  # current workspace in that case, and verify plugin identity before running local scripts\install.mjs.
+  if (-not [string]::IsNullOrEmpty($ScriptRoot)) {
+    $localPkg = Join-Path $ScriptRoot "package.json"
+    $localInstaller = Join-Path $ScriptRoot "scripts\install.mjs"
+    if ((Test-Path -LiteralPath $localPkg) -and (Test-Path -LiteralPath $localInstaller)) {
+      $isClineFast = $false
+      try {
+        $pkgObj = Get-Content -LiteralPath $localPkg -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($null -ne $pkgObj -and [string]$pkgObj.name -eq "cline-fast") {
+          $isClineFast = $true
+        }
+      } catch {
+        $isClineFast = $false
+      }
+      if ($isClineFast) {
+        Invoke-NodeInstaller -InstallerPath $localInstaller -ForwardArgs $forwardArgs -RunState $State
+        return
+      }
     }
   }
 
-  $defaultTarget = Join-Path $env:USERPROFILE ".cline\plugins\cline-fast"
-  $installedInstaller = Join-Path $defaultTarget "scripts\install.mjs"
-  if ($hasSubcmd -and ($InputArgs[0] -ne "install") -and (Test-Path $installedInstaller)) {
-    Invoke-NodeInstaller -InstallerPath $installedInstaller -ForwardArgs $forwardArgs -RunState $State
-    return
+  $homeDir = if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+    $env:USERPROFILE
+  } elseif (-not [string]::IsNullOrWhiteSpace($HOME)) {
+    $HOME
+  } else {
+    ""
+  }
+  if ($hasSubcmd -and ($InputArgs[0] -ne "install") -and (-not [string]::IsNullOrWhiteSpace($homeDir))) {
+    $defaultTarget = Join-Path $homeDir ".cline\plugins\cline-fast"
+    $installedInstaller = Join-Path $defaultTarget "scripts\install.mjs"
+    if (Test-Path -LiteralPath $installedInstaller) {
+      Invoke-NodeInstaller -InstallerPath $installedInstaller -ForwardArgs $forwardArgs -RunState $State
+      return
+    }
   }
 
   $repoUrl = if ($env:CLINE_FAST_REPO) { $env:CLINE_FAST_REPO } else { $defaultRepo }

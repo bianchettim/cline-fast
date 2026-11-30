@@ -1,6 +1,6 @@
 {
   "name": "cline-fast",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Latency, context-budget & tool-call accelerator plugin and MCP server for Cline Desktop and Cline CLI (optimized for local Ollama 64K/96K and cloud workflows)",
   "type": "module",
   "author": "Marcello Bianchetti <bianchettim@gmail.com>",

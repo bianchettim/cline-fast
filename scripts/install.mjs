@@ -530,7 +530,7 @@ async function verifyMcpServerLive(pluginRoot, env = process.env) {
         params: {
           protocolVersion: "2024-11-05",
           capabilities: {},
-          clientInfo: { name: "cline-fast-doctor", version: "0.1.1" },
+          clientInfo: { name: "cline-fast-doctor", version: "0.2.0" },
         },
       },
       { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },

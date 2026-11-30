@@ -982,4 +982,19 @@ describe("run_checks", () => {
     assert.equal(missingCmd.isError, true);
     assert.match(missingCmd.text, /\nExample: \{"commands":/);
   });
+
+  it("appends compact-mode tip when outputMode=full output is truncated", async () => {
+    const res = await runChecks({
+      outputMode: "full",
+      maxChars: 1200,
+      commands: [
+        {
+          name: "noisy",
+          command: `${nodeBin} -e "for (let i = 0; i < 60; i++) console.log('noisy_line_' + i + '_' + 'x'.repeat(30));"`,
+        },
+      ],
+    });
+    assert.equal(res.isError, false);
+    assert.match(res.text, /Tip: omit outputMode \(defaults to "compact"\)/);
+  });
 });

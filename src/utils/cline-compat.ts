@@ -136,7 +136,7 @@ export function buildToolDefinitions(opts: {
     {
       name: "apply_edits",
       timeoutMs: (budgetSec + 10) * 1000,
-      description: `Atomic multi-hunk/multi-file edits (1-50 files) + optional shell verify (<= ${budgetSec}s). Exact target in 1-based startLine..endLine window (or replaceAll). Nonempty hunks XOR full-file create (overwrite replaces). bestEffort=true commits valid files per file and skips verify on failure. ${cwdNote}`,
+      description: `Atomic multi-hunk/multi-file edits (1-50 files) + optional shell verify (<= ${budgetSec}s). Omit line bounds on unique targets (<=50-line drifts auto-recover); 1-based bounds or replaceAll. Nonempty hunks XOR full-file create (overwrite replaces). bestEffort=true commits valid files; diff=true shows +-2 lines. ${cwdNote}`,
       inputSchema: {
         type: "object",
         properties: {
@@ -171,6 +171,7 @@ export function buildToolDefinitions(opts: {
           },
           dryRun: { type: "boolean" },
           bestEffort: { type: "boolean" },
+          diff: { type: "boolean" },
           verify: { type: "string" },
           verifyTimeoutSec: {
             type: "integer",

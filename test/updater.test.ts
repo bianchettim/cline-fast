@@ -10,6 +10,7 @@ import {
   compareSemver,
   consumeSnapshotUpdateNotice,
   extractGithubSlug,
+  getUpdaterPaths,
   pickLatestSemverTag,
   runPluginUpdate,
   shouldTriggerBackgroundCheck,
@@ -151,5 +152,21 @@ describe("cline-fast updater", () => {
     assert.equal(failRes.status, "error");
     const stillPkg = JSON.parse(await fs.readFile(path.join(pluginDir, "package.json"), "utf8"));
     assert.equal(stillPkg.version, "0.3.0");
+  });
+
+  it("isolates updater state and lock files per install path when pluginDir differs", async () => {
+    const isoRoot = await fs.mkdtemp(path.join(os.tmpdir(), "cline-fast-upd-iso-"));
+    try {
+      const fakeHome = path.join(isoRoot, "isolated-home");
+      const env = { HOME: fakeHome, USERPROFILE: fakeHome };
+      const pathsA = getUpdaterPaths(env, path.join(isoRoot, "install-a"));
+      const pathsB = getUpdaterPaths(env, path.join(isoRoot, "install-b"));
+      assert.notEqual(pathsA.stateFile, pathsB.stateFile);
+      assert.notEqual(pathsA.lockFile, pathsB.lockFile);
+      assert.match(pathsA.stateFile, /installs[/\\][a-f0-9]{16}[/\\]update-state\.json$/);
+      assert.match(pathsB.stateFile, /installs[/\\][a-f0-9]{16}[/\\]update-state\.json$/);
+    } finally {
+      await fs.rm(isoRoot, { recursive: true, force: true });
+    }
   });
 });

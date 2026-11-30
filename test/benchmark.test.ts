@@ -173,6 +173,14 @@ describe("Cline session benchmark analyzer", () => {
                   verify: "npm test",
                 },
               },
+              {
+                type: "tool_use",
+                name: "cline-fast__run_checks",
+                input: {
+                  outputMode: "full",
+                  commands: [{ command: "npm test" }],
+                },
+              },
             ],
           },
         ],
@@ -223,9 +231,12 @@ describe("Cline session benchmark analyzer", () => {
       excessReads: 2,
     });
     assert.equal(split.withClineFast.sessions, 1);
-    assert.equal(split.withClineFast.logicalActions, 6); // 3 search + (2 edits + 1 verify)
+    assert.equal(split.withClineFast.logicalActions, 7); // 3 search + (2 edits + 1 verify) + 1 run_checks
     assert.equal(split.withClineFast.clineFastToolCalls.batch_search, 1);
     assert.equal(split.withClineFast.clineFastToolCalls.apply_edits, 1);
+    assert.equal(split.withClineFast.clineFastToolCalls.run_checks, 1);
+    assert.equal(split.withClineFast.runChecksFullMode, 1);
+    assert.equal(split.withClineFast.runChecksSingleCmd, 1);
     assert.equal(split.withClineFast.outputCutoffs, 0);
     assert.equal(split.withClineFast.compactionDrops, 0);
     assert.equal(split.withClineFast.duplicateFileReads, 0);
@@ -235,6 +246,7 @@ describe("Cline session benchmark analyzer", () => {
 
     const report = formatMetricsReport("Overall", split.overall);
     assert.match(report, /KV cache hit=/);
+    assert.match(report, /run_checks=1 \(full=1, single-cmd=1\)/);
     assert.match(report, /Diagnostics: output cutoffs=1, compaction drops\(>10K\)=1, duplicate read_files=2 \(top: big\.py x3\)/);
     const cmp = formatCompareReport(split.withoutClineFast, split.withClineFast);
     assert.match(cmp, /Turns \/ 10 actions/);

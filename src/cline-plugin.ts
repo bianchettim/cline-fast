@@ -12,6 +12,7 @@ import {
 } from "./tools/read-slices.js";
 import { runChecks, type RunChecksInput } from "./tools/run-checks.js";
 import { buildToolDefinitions } from "./utils/cline-compat.js";
+import { inferCwdFromExplicitAbsoluteTargets } from "./utils/cwd-infer.js";
 import {
   loadUserLocalRules,
   resolveClineFastConfig,
@@ -116,10 +117,12 @@ function isSameDir(a: string, b: string): boolean {
 }
 
 function resolvePluginCwd(
-  rawCwd: unknown,
+  toolName: ClineFastToolName,
+  args: Record<string, unknown>,
   workspaceRoot: string | undefined,
   env: NodeJS.ProcessEnv,
 ): { ok: true; cwd: string | undefined } | { ok: false; error: string } {
+  const rawCwd = args.cwd;
   if (rawCwd !== undefined && rawCwd !== null && typeof rawCwd !== "string") {
     return {
       ok: false,
@@ -140,6 +143,10 @@ function resolvePluginCwd(
       path.parse(cwd).root === cwd ||
       (home && isSameDir(cwd, canonicalizeDir(home)))
     ) {
+      const inferred = inferCwdFromExplicitAbsoluteTargets(toolName, args);
+      if (inferred) {
+        return { ok: true, cwd: inferred };
+      }
       return {
         ok: false,
         error:
@@ -215,12 +222,13 @@ export function createClineFastPlugin(
           timeoutMs: def.timeoutMs,
           retryable: false,
           execute: async (input, toolCtx) => {
-            const resolvedCwd = resolvePluginCwd(input?.cwd, workspaceRoot, env);
+            const safeInput = input ?? {};
+            const resolvedCwd = resolvePluginCwd(def.name, safeInput, workspaceRoot, env);
             if (!resolvedCwd.ok) {
               return { error: resolvedCwd.error };
             }
             const args = {
-              ...(input ?? {}),
+              ...safeInput,
               ...(resolvedCwd.cwd !== undefined ? { cwd: resolvedCwd.cwd } : {}),
             };
 
@@ -290,7 +298,7 @@ export function createClineFastPlugin(
         try {
           const updaterSettings = await resolveUpdaterSettings(env);
           if (updaterSettings.mode !== "off") {
-            const state = await readUpdateState(env);
+            const state = await readUpdateState(env, pluginDir);
             const notice = await consumeSnapshotUpdateNotice(pluginDir, version, env);
             if (notice) {
               ruleSections.push(notice);
@@ -300,6 +308,7 @@ export function createClineFastPlugin(
               await writeUpdateState(
                 { lastCheckAttemptAt: new Date(nowMs).toISOString() },
                 env,
+                pluginDir,
               ).catch(() => {});
               spawnBackgroundUpdateCheck(pluginDir, env);
             }
@@ -326,7 +335,7 @@ export function createClineFastPlugin(
           try {
             const [uSettings, uState] = await Promise.all([
               resolveUpdaterSettings(env),
-              readUpdateState(env),
+              readUpdateState(env, pluginDir),
             ]);
             updateLine = `updater: ${uSettings.mode} (${uSettings.channel}), lastCheck=${uState.lastCheckAt ?? "never"}${uState.availableVersion ? `, available=v${uState.availableVersion}` : ""}`;
           } catch {

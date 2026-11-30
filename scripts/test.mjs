@@ -8,10 +8,8 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 const testDir = path.join(rootDir, "test");
-const tmpOutDir = path.join(rootDir, ".tmp", "tests");
-
-await fs.rm(tmpOutDir, { recursive: true, force: true });
-await fs.mkdir(tmpOutDir, { recursive: true });
+const tmpDir = path.join(rootDir, ".tmp");
+const tmpOutDir = path.join(tmpDir, "tests");
 
 const entries = (await fs.readdir(testDir))
   .filter((f) => f.endsWith(".test.ts"))
@@ -54,6 +52,7 @@ const DROPPED_ENV = new RegExp(
     "AGY_FAST_.*",
     "CLINE_MCP_SETTINGS_PATH",
     "CLINE_DATA_DIR",
+    "CLINE_PLUGIN_ROOT|PLUGIN_ROOT",
     "NODE_USE_ENV_PROXY",
     "HOME|USERPROFILE|HOMEDRIVE|HOMEPATH|XDG_CONFIG_HOME",
     "GIT_CONFIG_(?:GLOBAL|SYSTEM|NOSYSTEM|PARAMETERS|COUNT|KEY_.*|VALUE_.*)",
@@ -88,5 +87,5 @@ try {
   await fs.rm(testHome, { recursive: true, force: true });
 }
 
-await fs.rm(path.join(rootDir, ".tmp"), { recursive: true, force: true });
+await fs.rm(tmpDir, { recursive: true, force: true });
 process.exit(status);

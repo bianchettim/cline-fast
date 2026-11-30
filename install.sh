@@ -13,7 +13,7 @@ set -eu
 
 PLUGIN_NAME="cline-fast"
 DEFAULT_REPO="https://github.com/bianchettim/cline-fast.git"
-DEFAULT_TARGET="${HOME}/.cline/plugins/${PLUGIN_NAME}"
+DEFAULT_TARGET="${HOME:+${HOME}/.cline/plugins/${PLUGIN_NAME}}"
 
 if ! command -v node >/dev/null 2>&1; then
   echo "Error: Node.js >= 22 is required. Install Node.js first: https://nodejs.org/" >&2
@@ -57,7 +57,7 @@ if [ -n "$SCRIPT_DIR" ] &&
   fi
 fi
 
-if [ "${HAS_SUBCMD}" -eq 1 ] && [ "${1:-}" != "install" ] && [ -f "${DEFAULT_TARGET}/scripts/install.mjs" ]; then
+if [ "${HAS_SUBCMD}" -eq 1 ] && [ "${1:-}" != "install" ] && [ -n "${DEFAULT_TARGET}" ] && [ -f "${DEFAULT_TARGET}/scripts/install.mjs" ]; then
   exec node "${DEFAULT_TARGET}/scripts/install.mjs" "$@"
 fi
 
