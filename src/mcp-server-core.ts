@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { McpStdioServer } from "./protocol/mcp.js";
 import { runApplyEdits, type ApplyEditsInput } from "./tools/apply-edits.js";
 import { runBatchSearch, type BatchSearchInput } from "./tools/batch-search.js";
+import { runScript, type RunScriptInput } from "./tools/code-mode.js";
 import {
   runQuickOutline,
   runReadSlices,
@@ -42,6 +43,7 @@ export interface ClineFastServerOptions {
   maxBytes?: number;
   processCwd?: () => string;
   pluginRoot?: string;
+  codeMode?: boolean;
   tools?: readonly ClineFastToolName[] | ReadonlySet<ClineFastToolName>;
 }
 
@@ -53,6 +55,7 @@ type ParsedServerCliArgs =
       profile?: ClineFastProfileName;
       schemaCompat?: SchemaCompatMode;
       maxBytes?: number;
+      codeMode?: boolean;
       tools?: Set<ClineFastToolName>;
     }
   | { ok: false; error: string };
@@ -64,6 +67,7 @@ export function parseMcpServerCliArgs(
   let profile: ClineFastProfileName | undefined;
   let schemaCompat: SchemaCompatMode | undefined;
   let maxBytes: number | undefined;
+  let codeMode: boolean | undefined;
   let tools: Set<ClineFastToolName> | undefined;
 
   for (let i = 0; i < argv.length; i++) {
@@ -138,6 +142,14 @@ export function parseMcpServerCliArgs(
       schemaCompat = parsed;
       continue;
     }
+    if (arg === "--code-mode") {
+      codeMode = true;
+      continue;
+    }
+    if (arg === "--no-code-mode") {
+      codeMode = false;
+      continue;
+    }
     return {
       ok: false,
       error: `Unknown argument ${JSON.stringify(arg)}. Run with --help for usage.`,
@@ -158,7 +170,7 @@ export function parseMcpServerCliArgs(
     }
   }
 
-  return { ok: true, help: false, profile, schemaCompat, maxBytes, tools };
+  return { ok: true, help: false, profile, schemaCompat, maxBytes, codeMode, tools };
 }
 
 export function printMcpServerHelp(): void {
@@ -167,14 +179,15 @@ export function printMcpServerHelp(): void {
       "cline-fast MCP stdio server",
       "",
       "Usage:",
-      "  cline-fast-mcp [--profile <ollama-64k|ollama-96k|standard>] [--tools <list>] [--schema-compat <standard|minimal>] [--max-bytes <N>]",
-      "  cline-fast-mcp --cli <search|outline|slice|edit|check> [args...]",
+      "  cline-fast-mcp [--profile <ollama-64k|ollama-96k|standard>] [--tools <list>] [--schema-compat <standard|minimal>] [--max-bytes <N>] [--code-mode]",
+      "  cline-fast-mcp --cli <search|outline|slice|edit|check|script> [args...]",
       "",
       "Options:",
       "  --profile <name>               Preset profile (ollama-64k | ollama-96k | standard; env: CLINE_FAST_PROFILE)",
       `  --tools <list>                 Comma-separated subset (${ALL_TOOLS.join(", ")}; env: CLINE_FAST_TOOLS)`,
       "  --schema-compat <mode>         Schema subset (standard | minimal; env: CLINE_FAST_SCHEMA_COMPAT)",
       "  --max-bytes <N>                Inline UTF-8 output ceiling (1000..32000; env: CLINE_FAST_MAX_BYTES)",
+      "  --code-mode | --no-code-mode   Enable or disable the opt-in run_script Code Mode tool (env: CLINE_FAST_CODE_MODE)",
       "  -h, --help                     Show this help message",
       "",
     ].join("\n"),
@@ -294,6 +307,9 @@ export function createClineFastServer(
     ...(options.profile ? { CLINE_FAST_PROFILE: options.profile } : {}),
     ...(options.schemaCompat ? { CLINE_FAST_SCHEMA_COMPAT: options.schemaCompat } : {}),
     ...(options.maxBytes !== undefined ? { CLINE_FAST_MAX_BYTES: String(options.maxBytes) } : {}),
+    ...(options.codeMode !== undefined
+      ? { CLINE_FAST_CODE_MODE: options.codeMode ? "true" : "false" }
+      : {}),
   };
 
   const selectedTools =
@@ -462,6 +478,13 @@ export function createClineFastServer(
         if (initialDef.name === "quick_outline") {
           return runQuickOutline(resolved.value as unknown as QuickOutlineInput, {
             maxBytes: cfg.maxBytes,
+          });
+        }
+        if (initialDef.name === "run_script") {
+          return runScript(resolved.value as unknown as RunScriptInput, {
+            maxBytes: cfg.maxBytes,
+            budgetSec: Math.min(cfg.mcpBudgetSec, 120),
+            env,
           });
         }
         return runChecks(

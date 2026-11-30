@@ -104,6 +104,25 @@ node /path/to/cline-fast/dist/mcp-server.mjs --cli --help
 
 ---
 
+## Opt-In Local Code Mode (`run_script`)
+
+Inspired by [Cloudflare's Code Mode](https://blog.cloudflare.com/code-mode), you can opt into a 6th tool, **`run_script`**, which exposes a compact typed TypeScript declaration (`fast.*`) in the routing rules and runs an async JS snippet in an isolated Node 22 child process with sanitized env and disabled network (`fetch`/`WebSocket`):
+
+- **Hybrid mode (recommended, 6 tools):** keeps direct single-phase tools (`batch_search`, `quick_outline`, `read_slices`, `apply_edits`, `run_checks`) plus `run_script` for multi-step cross-tool chains (`fast.grep` -> filter -> `fast.readLines`/`fast.readSpill` -> `fast.edit`/`fast.check`) while keeping intermediate matches out of context:
+  ```bash
+  node scripts/install.mjs config --code-mode
+  ```
+- **Code-Mode-only A/B mode:** expose only `run_script` + `.d.ts` rules:
+  ```bash
+  node scripts/install.mjs config --code-mode --tools run_script
+  ```
+- **Disable anytime (`5` core tools):**
+  ```bash
+  node scripts/install.mjs config --no-code-mode --tools all
+  ```
+
+---
+
 ## Offline Cline Session Benchmark
 
 Measure your real Cline Desktop / CLI sessions locally under `~/.cline/data/sessions/` (nothing leaves your machine):
@@ -114,6 +133,9 @@ node dist/benchmark.mjs analyze --local
 
 # Compare sessions with vs. without cline-fast
 node dist/benchmark.mjs analyze --local --split-usage
+
+# Compare 5-tool cline-fast sessions vs. sessions using run_script (Code Mode)
+node dist/benchmark.mjs analyze --local --split-code-mode
 
 # Compare two specific sessions
 node dist/benchmark.mjs compare --before ~/.cline/data/sessions/session_A --after ~/.cline/data/sessions/session_B

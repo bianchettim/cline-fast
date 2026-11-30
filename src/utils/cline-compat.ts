@@ -1,5 +1,5 @@
 import {
-  ALL_TOOLS,
+  resolveEnabledTools,
   type ClineFastToolName,
   type ResolvedClineFastConfig,
 } from "./profile.js";
@@ -288,9 +288,28 @@ export function buildToolDefinitions(opts: {
         required: ["commands"],
       },
     },
+    {
+      name: "run_script",
+      timeoutMs: (Math.min(budgetSec, 120) + 10) * 1000,
+      description: `Execute 1 async JS snippet with the fast.* workspace API (grep/listFiles/readLines/readSpill/search/outline/slices/edit/check) to chain multi-step cross-tool workflows and filter intermediate data in memory. ${cwdNote} Output <= ${maxBytes}B UTF-8.`,
+      inputSchema: {
+        type: "object",
+        properties: {
+          cwd: { type: "string" },
+          code: { type: "string" },
+          timeoutSec: {
+            type: "integer",
+            minimum: 1,
+            maximum: Math.min(budgetSec, 120),
+          },
+          maxChars: { type: "integer", minimum: 500, maximum: maxBytes },
+        },
+        required: ["code"],
+      },
+    },
   ];
 
-  const activeSet = selected ?? new Set<ClineFastToolName>(ALL_TOOLS);
+  const activeSet = resolveEnabledTools(profile, selected);
   return rawDefs
     .filter((def) => activeSet.has(def.name))
     .map((def) =>

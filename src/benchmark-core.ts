@@ -86,6 +86,9 @@ export interface ClineBenchmarkMetrics {
   clineFastToolCalls: Record<string, number>;
   runChecksFullMode: number;
   runChecksSingleCmd: number;
+  runScriptCalls: number;
+  runScriptInternalOps: number;
+  runScriptErrors: number;
   totalInputTokens: number;
   totalOutputTokens: number;
   totalCacheReadTokens: number;
@@ -125,6 +128,7 @@ const CLINE_FAST_CANONICAL_TOOLS = new Set([
   "read_slices",
   "quick_outline",
   "run_checks",
+  "run_script",
 ]);
 
 const READONLY_SHELL_RE =
@@ -423,6 +427,9 @@ export function computeMetricsFromSessions(
   let spawnAgentCalls = 0;
   let runChecksFullMode = 0;
   let runChecksSingleCmd = 0;
+  let runScriptCalls = 0;
+  let runScriptInternalOps = 0;
+  let runScriptErrors = 0;
   let totalInputTokens = 0;
   let totalOutputTokens = 0;
   let totalCacheReadTokens = 0;
@@ -503,6 +510,8 @@ export function computeMetricsFromSessions(
               if (Array.isArray(inputObj?.commands) && inputObj.commands.length === 1) {
                 runChecksSingleCmd += 1;
               }
+            } else if (name === "run_script") {
+              runScriptCalls += 1;
             }
           }
 
@@ -552,12 +561,32 @@ export function computeMetricsFromSessions(
         if (msg.role === "user") {
           for (const part of parts) {
             if (!part || typeof part !== "object") continue;
-            const tr = part as ClineToolResultPart;
+            const tr = part as ClineToolResultPart & { isError?: boolean; is_error?: boolean };
             if (tr.type !== "tool_result" && tr.type !== "tool-result") continue;
             const name = normalizeToolName(tr.name || tr.toolName);
-            const bytes = Buffer.byteLength(JSON.stringify(tr.content ?? ""), "utf8");
+            const rawStr = JSON.stringify(tr.content ?? "");
+            const bytes = Buffer.byteLength(rawStr, "utf8");
             toolResultBytesTotal += bytes;
             toolResultBytesByTool[name] = (toolResultBytesByTool[name] ?? 0) + bytes;
+            if (name === "run_script") {
+              const txt = extractMessageText(tr.content);
+              const opMatch = /\[run_script:\s*(\d+)\s+ops?\b/.exec(txt);
+              if (opMatch) {
+                const ops = Number.parseInt(opMatch[1]!, 10);
+                if (Number.isFinite(ops) && ops > 0) {
+                  runScriptInternalOps += ops;
+                  logicalActions += Math.max(0, ops - 1);
+                }
+              }
+              if (
+                tr.isError === true ||
+                tr.is_error === true ||
+                /^\s*(?:Error:|ReferenceError:|SyntaxError:|TypeError:|RangeError:)/.test(txt) ||
+                rawStr.startsWith('{"error":')
+              ) {
+                runScriptErrors += 1;
+              }
+            }
           }
         }
       }
@@ -620,6 +649,9 @@ export function computeMetricsFromSessions(
     clineFastToolCalls,
     runChecksFullMode,
     runChecksSingleCmd,
+    runScriptCalls,
+    runScriptInternalOps,
+    runScriptErrors,
     totalInputTokens,
     totalOutputTokens,
     totalCacheReadTokens,
@@ -705,6 +737,63 @@ export async function analyzeClineSessions(
   };
 }
 
+export interface CodeModeSplitMetrics {
+  standardFast: ClineBenchmarkMetrics;
+  withCodeMode: ClineBenchmarkMetrics;
+}
+
+export async function analyzeCodeModeComparison(
+  paths: string[],
+  options: ClineSessionAnalyzeOptions = {},
+): Promise<CodeModeSplitMetrics> {
+  const loaded: ClineSessionRecord[] = [];
+  for (const p of paths) {
+    const rec = await loadClineSession(p);
+    if (rec) loaded.push(rec);
+  }
+
+  let filtered = loaded.filter((s) => {
+    if (options.sinceMs !== undefined && s.startedAtMs < options.sinceMs) return false;
+    if (options.untilMs !== undefined && s.startedAtMs > options.untilMs) return false;
+    if (options.modelFilter) {
+      const m = (s.meta.model || "").toLowerCase();
+      if (!m.includes(options.modelFilter.toLowerCase())) return false;
+    }
+    return true;
+  });
+
+  filtered.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  if (options.recent !== undefined && options.recent > 0) {
+    filtered = filtered.slice(0, options.recent);
+  }
+
+  const standardFast: ClineSessionRecord[] = [];
+  const withCodeMode: ClineSessionRecord[] = [];
+  for (const s of filtered) {
+    let usesFast = false;
+    let usesRunScript = false;
+    for (const m of s.messages) {
+      if (m.role !== "assistant" || !Array.isArray(m.content)) continue;
+      for (const p of m.content) {
+        if (!p || typeof p !== "object") continue;
+        const part = p as ClineToolCallPart;
+        if (part.type !== "tool_use" && part.type !== "tool-call") continue;
+        const n = normalizeToolName(part.name || part.toolName);
+        if (CLINE_FAST_CANONICAL_TOOLS.has(n)) usesFast = true;
+        if (n === "run_script") usesRunScript = true;
+      }
+    }
+    if (!usesFast) continue;
+    if (usesRunScript) withCodeMode.push(s);
+    else standardFast.push(s);
+  }
+
+  return {
+    standardFast: computeMetricsFromSessions(standardFast),
+    withCodeMode: computeMetricsFromSessions(withCodeMode),
+  };
+}
+
 export function formatMetricsReport(
   label: string,
   m: ClineBenchmarkMetrics,
@@ -733,7 +822,9 @@ export function formatMetricsReport(
         .map(([k, v]) =>
           k === "run_checks"
             ? `${k}=${v} (full=${m.runChecksFullMode}, single-cmd=${m.runChecksSingleCmd})`
-            : `${k}=${v}`,
+            : k === "run_script"
+              ? `${k}=${v} (ops=${m.runScriptInternalOps}, err=${m.runScriptErrors})`
+              : `${k}=${v}`,
         )
         .join(", ")}`,
     );

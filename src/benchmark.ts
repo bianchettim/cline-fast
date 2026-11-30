@@ -1,6 +1,7 @@
 import path from "node:path";
 import {
   analyzeClineSessions,
+  analyzeCodeModeComparison,
   discoverClineSessions,
   formatCompareReport,
   formatMetricsReport,
@@ -13,8 +14,8 @@ function printHelp(): void {
       "cline-fast offline session benchmark CLI",
       "",
       "Usage:",
-      "  node dist/benchmark.mjs analyze --local [--recent N] [--since ISO] [--until ISO] [--model substr] [--split-usage] [--json]",
-      "  node dist/benchmark.mjs analyze <sessionPath...> [--split-usage] [--json]",
+      "  node dist/benchmark.mjs analyze --local [--recent N] [--since ISO] [--until ISO] [--model substr] [--split-usage] [--split-code-mode] [--json]",
+      "  node dist/benchmark.mjs analyze <sessionPath...> [--split-usage] [--split-code-mode] [--json]",
       "  node dist/benchmark.mjs compare --before <path> --after <path> [--json]",
       "",
     ].join("\n"),
@@ -43,6 +44,7 @@ async function main(): Promise<void> {
   let untilMs: number | undefined;
   let modelFilter: string | undefined;
   let splitUsage = false;
+  let splitCodeMode = false;
   let json = false;
   let beforePath: string | undefined;
   let afterPath: string | undefined;
@@ -53,6 +55,7 @@ async function main(): Promise<void> {
     const a = args[i]!;
     if (a === "--local") local = true;
     else if (a === "--split-usage") splitUsage = true;
+    else if (a === "--split-code-mode") splitCodeMode = true;
     else if (a === "--json") json = true;
     else if (a === "--recent") {
       recent = Number.parseInt(takeFlag(args, i, a), 10);
@@ -108,6 +111,17 @@ async function main(): Promise<void> {
     });
 
     if (json) {
+      if (splitCodeMode) {
+        const cm = await analyzeCodeModeComparison(targets, {
+          recent,
+          sinceMs: Number.isFinite(sinceMs) ? sinceMs : undefined,
+          untilMs: Number.isFinite(untilMs) ? untilMs : undefined,
+          modelFilter,
+          hooksLogPath,
+        });
+        process.stdout.write(`${JSON.stringify({ overall: res.overall, ...cm }, null, 2)}\n`);
+        return;
+      }
       process.stdout.write(`${JSON.stringify(splitUsage ? res : res.overall, null, 2)}\n`);
       return;
     }
@@ -119,6 +133,23 @@ async function main(): Promise<void> {
       if (res.withoutClineFast.sessions > 0 && res.withClineFast.sessions > 0) {
         process.stdout.write(
           `\n${formatCompareReport(res.withoutClineFast, res.withClineFast)}\n`,
+        );
+      }
+    }
+    if (splitCodeMode) {
+      const cm = await analyzeCodeModeComparison(targets, {
+        recent,
+        sinceMs: Number.isFinite(sinceMs) ? sinceMs : undefined,
+        untilMs: Number.isFinite(untilMs) ? untilMs : undefined,
+        modelFilter,
+        hooksLogPath,
+      });
+      process.stdout.write(
+        `\n${formatMetricsReport("cline-fast Standard (without run_script)", cm.standardFast)}\n\n${formatMetricsReport("cline-fast With Code Mode (run_script)", cm.withCodeMode)}\n`,
+      );
+      if (cm.standardFast.sessions > 0 && cm.withCodeMode.sessions > 0) {
+        process.stdout.write(
+          `\n${formatCompareReport(cm.standardFast, cm.withCodeMode)}\n`,
         );
       }
     }

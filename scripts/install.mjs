@@ -15,6 +15,7 @@ const ALL_TOOLS = [
   "read_slices",
   "quick_outline",
   "run_checks",
+  "run_script",
 ];
 
 const RUNTIME_FILES = [
@@ -170,6 +171,7 @@ function parseArgs(argv) {
     tools: null,
     schemaCompat: null,
     maxBytes: null,
+    codeMode: null,
     autoUpdate: null,
     channel: null,
     rules: false,
@@ -251,6 +253,10 @@ function parseArgs(argv) {
       opts.skipVersion = a.startsWith("--skip-version=")
         ? a.slice(15)
         : nextVal("--skip-version");
+    } else if (a === "--code-mode") {
+      opts.codeMode = true;
+    } else if (a === "--no-code-mode") {
+      opts.codeMode = false;
     } else {
       throw new Error(`Unknown option: ${a}`);
     }
@@ -289,6 +295,7 @@ function printHelp() {
       "  --tools <list|all>              Comma-separated tool subset or 'all'",
       "  --schema-compat <standard|min>  JSON Schema profile",
       "  --max-bytes <N>                 Max inline output bytes (1000..32000)",
+      "  --code-mode | --no-code-mode    Enable or disable Local Code Mode (run_script tool)",
       "  --auto-update <auto|notify|off> Background updater mode",
       "  --channel <release|main>        Update channel",
       "  --rules                         Include routing rules with mcp-config",
@@ -367,6 +374,7 @@ function updateUserProfileConfig(opts, env = process.env) {
   }
   if (opts.maxBytes !== null) next.maxBytes = opts.maxBytes;
   if (opts.schemaCompat !== null) next.schemaCompat = opts.schemaCompat;
+  if (opts.codeMode !== null) next.codeMode = opts.codeMode;
   if (opts.tools !== null) {
     if (opts.tools === "all") {
       delete next.tools;
@@ -389,6 +397,11 @@ function buildMcpServerEntry(serverEntryPath, opts) {
   }
   if (opts.maxBytes !== null) {
     args.push("--max-bytes", String(opts.maxBytes));
+  }
+  if (opts.codeMode === true) {
+    args.push("--code-mode");
+  } else if (opts.codeMode === false) {
+    args.push("--no-code-mode");
   }
   return {
     transport: {
@@ -456,12 +469,23 @@ async function verifyPluginInProcess(pluginRoot) {
     workspaceInfo: { rootPath: SOURCE_ROOT },
   });
   const outlineTool = tools.find((t) => t.name === "quick_outline");
-  if (!outlineTool) {
-    throw new Error("quick_outline tool was not registered during setup().");
-  }
-  const out = await outlineTool.execute({ paths: ["package.json"] });
-  if (typeof out !== "string" || !out.includes("Outline: package.json")) {
-    throw new Error(`Unexpected quick_outline smoke output: ${JSON.stringify(out)}`);
+  if (outlineTool) {
+    const out = await outlineTool.execute({ paths: ["package.json"] });
+    if (typeof out !== "string" || !out.includes("Outline: package.json")) {
+      throw new Error(`Unexpected quick_outline smoke output: ${JSON.stringify(out)}`);
+    }
+  } else {
+    const scriptTool = tools.find((t) => t.name === "run_script");
+    if (!scriptTool) {
+      throw new Error("Neither quick_outline nor run_script was registered during setup().");
+    }
+    const out = await scriptTool.execute({
+      code: 'return await fast.listFiles("package.json");',
+      cwd: SOURCE_ROOT,
+    });
+    if (typeof out !== "string" || !out.includes("package.json")) {
+      throw new Error(`Unexpected run_script smoke output: ${JSON.stringify(out)}`);
+    }
   }
   return {
     toolNames: tools.map((t) => t.name),
@@ -482,7 +506,9 @@ async function verifyMcpServerLive(pluginRoot, env = process.env) {
       stdio: ["pipe", "pipe", "ignore"],
       windowsHide: true,
     });
-    let stdout = "";
+    let buffer = "";
+    let listedTools = null;
+    let callSent = false;
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
       reject(new Error("MCP server smoke test timed out."));
@@ -490,7 +516,40 @@ async function verifyMcpServerLive(pluginRoot, env = process.env) {
     timer.unref();
 
     child.stdout.on("data", (d) => {
-      stdout += d.toString("utf8");
+      buffer += d.toString("utf8");
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        try {
+          const msg = JSON.parse(line);
+          if (msg.id === 2 && !callSent) {
+            listedTools = msg?.result?.tools?.map((t) => t.name) ?? [];
+            callSent = true;
+            const callParams = listedTools.includes("quick_outline")
+              ? { name: "quick_outline", arguments: { cwd: SOURCE_ROOT, paths: ["package.json"] } }
+              : {
+                  name: "run_script",
+                  arguments: {
+                    cwd: SOURCE_ROOT,
+                    code: 'return await fast.listFiles("package.json");',
+                  },
+                };
+            child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: callParams })}\n`);
+            child.stdin.end();
+          } else if (msg.id === 3) {
+            clearTimeout(timer);
+            const text = msg?.result?.content?.[0]?.text ?? "";
+            if (!listedTools || listedTools.length < 1 || !text.includes("package.json")) {
+              reject(new Error(`Unexpected MCP smoke response (tools=${listedTools?.length ?? 0})`));
+              return;
+            }
+            resolve({ tools: listedTools });
+          }
+        } catch {
+          // Wait for complete JSON line
+        }
+      }
     });
     child.on("error", (err) => {
       clearTimeout(timer);
@@ -498,27 +557,8 @@ async function verifyMcpServerLive(pluginRoot, env = process.env) {
     });
     child.on("close", (code) => {
       clearTimeout(timer);
-      if (code !== 0) {
-        reject(new Error(`MCP server exited with code ${code}`));
-        return;
-      }
-      try {
-        const msgs = stdout
-          .trim()
-          .split("\n")
-          .filter(Boolean)
-          .map((l) => JSON.parse(l));
-        const list = msgs.find((m) => m.id === 2);
-        const tools = list?.result?.tools?.map((t) => t.name) ?? [];
-        const call = msgs.find((m) => m.id === 3);
-        const text = call?.result?.content?.[0]?.text ?? "";
-        if (tools.length < 5 || !text.includes("Outline: package.json")) {
-          reject(new Error(`Unexpected MCP smoke response (tools=${tools.length})`));
-          return;
-        }
-        resolve({ tools });
-      } catch (err) {
-        reject(err);
+      if (!callSent || !listedTools) {
+        reject(new Error(`MCP server exited unexpectedly with code ${code}`));
       }
     });
 
@@ -534,18 +574,8 @@ async function verifyMcpServerLive(pluginRoot, env = process.env) {
         },
       },
       { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
-      {
-        jsonrpc: "2.0",
-        id: 3,
-        method: "tools/call",
-        params: {
-          name: "quick_outline",
-          arguments: { cwd: SOURCE_ROOT, paths: ["package.json"] },
-        },
-      },
     ];
     child.stdin.write(reqs.map((r) => JSON.stringify(r)).join("\n") + "\n");
-    child.stdin.end();
   });
 }
 
@@ -726,6 +756,7 @@ async function runConfig(opts) {
     opts.profileExplicit ||
     opts.maxBytes !== null ||
     opts.schemaCompat !== null ||
+    opts.codeMode !== null ||
     opts.tools !== null;
   const hasUpdaterChange = opts.autoUpdate !== null || opts.channel !== null;
 

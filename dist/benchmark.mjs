@@ -13,12 +13,16 @@ import readline from "node:readline";
 // src/utils/profile.ts
 import os from "node:os";
 import path from "node:path";
-var ALL_TOOLS = [
+var CORE_TOOLS = [
   "batch_search",
   "apply_edits",
   "read_slices",
   "quick_outline",
   "run_checks"
+];
+var ALL_TOOLS = [
+  ...CORE_TOOLS,
+  "run_script"
 ];
 var ALL_TOOL_SET = new Set(ALL_TOOLS);
 function getClineHomeDir(env = process.env) {
@@ -43,7 +47,8 @@ var CLINE_FAST_CANONICAL_TOOLS = /* @__PURE__ */ new Set([
   "apply_edits",
   "read_slices",
   "quick_outline",
-  "run_checks"
+  "run_checks",
+  "run_script"
 ]);
 var READONLY_SHELL_RE = /^\s*(?:rg|grep|egrep|fgrep|find|fd|ls|tree|cat|head|tail|wc|stat|file|git\s+(?:status|diff|log|show|branch|ls-files|rev-parse|blame|tag))\b/i;
 function normalizeToolName(raw) {
@@ -279,6 +284,9 @@ function computeMetricsFromSessions(records, toolDurationsMs) {
   let spawnAgentCalls = 0;
   let runChecksFullMode = 0;
   let runChecksSingleCmd = 0;
+  let runScriptCalls = 0;
+  let runScriptInternalOps = 0;
+  let runScriptErrors = 0;
   let totalInputTokens = 0;
   let totalOutputTokens = 0;
   let totalCacheReadTokens = 0;
@@ -348,6 +356,8 @@ function computeMetricsFromSessions(records, toolDurationsMs) {
               if (Array.isArray(inputObj?.commands) && inputObj.commands.length === 1) {
                 runChecksSingleCmd += 1;
               }
+            } else if (name === "run_script") {
+              runScriptCalls += 1;
             }
           }
           if (name === "run_commands") {
@@ -389,9 +399,24 @@ function computeMetricsFromSessions(records, toolDurationsMs) {
             const tr = part;
             if (tr.type !== "tool_result" && tr.type !== "tool-result") continue;
             const name = normalizeToolName(tr.name || tr.toolName);
-            const bytes = Buffer.byteLength(JSON.stringify(tr.content ?? ""), "utf8");
+            const rawStr = JSON.stringify(tr.content ?? "");
+            const bytes = Buffer.byteLength(rawStr, "utf8");
             toolResultBytesTotal += bytes;
             toolResultBytesByTool[name] = (toolResultBytesByTool[name] ?? 0) + bytes;
+            if (name === "run_script") {
+              const txt = extractMessageText(tr.content);
+              const opMatch = /\[run_script:\s*(\d+)\s+ops?\b/.exec(txt);
+              if (opMatch) {
+                const ops = Number.parseInt(opMatch[1], 10);
+                if (Number.isFinite(ops) && ops > 0) {
+                  runScriptInternalOps += ops;
+                  logicalActions += Math.max(0, ops - 1);
+                }
+              }
+              if (tr.isError === true || tr.is_error === true || /^\s*(?:Error:|ReferenceError:|SyntaxError:|TypeError:|RangeError:)/.test(txt) || rawStr.startsWith('{"error":')) {
+                runScriptErrors += 1;
+              }
+            }
           }
         }
       }
@@ -440,6 +465,9 @@ function computeMetricsFromSessions(records, toolDurationsMs) {
     clineFastToolCalls,
     runChecksFullMode,
     runChecksSingleCmd,
+    runScriptCalls,
+    runScriptInternalOps,
+    runScriptErrors,
     totalInputTokens,
     totalOutputTokens,
     totalCacheReadTokens,
@@ -496,6 +524,50 @@ async function analyzeClineSessions(paths, options = {}) {
     withoutClineFast: computeMetricsFromSessions(withoutFast)
   };
 }
+async function analyzeCodeModeComparison(paths, options = {}) {
+  const loaded = [];
+  for (const p of paths) {
+    const rec = await loadClineSession(p);
+    if (rec) loaded.push(rec);
+  }
+  let filtered = loaded.filter((s) => {
+    if (options.sinceMs !== void 0 && s.startedAtMs < options.sinceMs) return false;
+    if (options.untilMs !== void 0 && s.startedAtMs > options.untilMs) return false;
+    if (options.modelFilter) {
+      const m = (s.meta.model || "").toLowerCase();
+      if (!m.includes(options.modelFilter.toLowerCase())) return false;
+    }
+    return true;
+  });
+  filtered.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  if (options.recent !== void 0 && options.recent > 0) {
+    filtered = filtered.slice(0, options.recent);
+  }
+  const standardFast = [];
+  const withCodeMode = [];
+  for (const s of filtered) {
+    let usesFast = false;
+    let usesRunScript = false;
+    for (const m of s.messages) {
+      if (m.role !== "assistant" || !Array.isArray(m.content)) continue;
+      for (const p of m.content) {
+        if (!p || typeof p !== "object") continue;
+        const part = p;
+        if (part.type !== "tool_use" && part.type !== "tool-call") continue;
+        const n = normalizeToolName(part.name || part.toolName);
+        if (CLINE_FAST_CANONICAL_TOOLS.has(n)) usesFast = true;
+        if (n === "run_script") usesRunScript = true;
+      }
+    }
+    if (!usesFast) continue;
+    if (usesRunScript) withCodeMode.push(s);
+    else standardFast.push(s);
+  }
+  return {
+    standardFast: computeMetricsFromSessions(standardFast),
+    withCodeMode: computeMetricsFromSessions(withCodeMode)
+  };
+}
 function formatMetricsReport(label, m) {
   const pct = (v) => `${(v * 100).toFixed(1)}%`;
   const kb = (b) => `${(b / 1024).toFixed(1)} KB`;
@@ -516,7 +588,7 @@ function formatMetricsReport(label, m) {
   if (fastEntries.length > 0) {
     lines.push(
       `cline-fast calls: ${fastEntries.map(
-        ([k, v]) => k === "run_checks" ? `${k}=${v} (full=${m.runChecksFullMode}, single-cmd=${m.runChecksSingleCmd})` : `${k}=${v}`
+        ([k, v]) => k === "run_checks" ? `${k}=${v} (full=${m.runChecksFullMode}, single-cmd=${m.runChecksSingleCmd})` : k === "run_script" ? `${k}=${v} (ops=${m.runScriptInternalOps}, err=${m.runScriptErrors})` : `${k}=${v}`
       ).join(", ")}`
     );
   }
@@ -556,8 +628,8 @@ function printHelp() {
       "cline-fast offline session benchmark CLI",
       "",
       "Usage:",
-      "  node dist/benchmark.mjs analyze --local [--recent N] [--since ISO] [--until ISO] [--model substr] [--split-usage] [--json]",
-      "  node dist/benchmark.mjs analyze <sessionPath...> [--split-usage] [--json]",
+      "  node dist/benchmark.mjs analyze --local [--recent N] [--since ISO] [--until ISO] [--model substr] [--split-usage] [--split-code-mode] [--json]",
+      "  node dist/benchmark.mjs analyze <sessionPath...> [--split-usage] [--split-code-mode] [--json]",
       "  node dist/benchmark.mjs compare --before <path> --after <path> [--json]",
       ""
     ].join("\n")
@@ -583,6 +655,7 @@ async function main() {
   let untilMs;
   let modelFilter;
   let splitUsage = false;
+  let splitCodeMode = false;
   let json = false;
   let beforePath;
   let afterPath;
@@ -592,6 +665,7 @@ async function main() {
     const a = args[i];
     if (a === "--local") local = true;
     else if (a === "--split-usage") splitUsage = true;
+    else if (a === "--split-code-mode") splitCodeMode = true;
     else if (a === "--json") json = true;
     else if (a === "--recent") {
       recent = Number.parseInt(takeFlag(args, i, a), 10);
@@ -640,6 +714,18 @@ async function main() {
       hooksLogPath
     });
     if (json) {
+      if (splitCodeMode) {
+        const cm = await analyzeCodeModeComparison(targets, {
+          recent,
+          sinceMs: Number.isFinite(sinceMs) ? sinceMs : void 0,
+          untilMs: Number.isFinite(untilMs) ? untilMs : void 0,
+          modelFilter,
+          hooksLogPath
+        });
+        process.stdout.write(`${JSON.stringify({ overall: res.overall, ...cm }, null, 2)}
+`);
+        return;
+      }
       process.stdout.write(`${JSON.stringify(splitUsage ? res : res.overall, null, 2)}
 `);
       return;
@@ -658,6 +744,29 @@ ${formatMetricsReport("With cline-fast", res.withClineFast)}
         process.stdout.write(
           `
 ${formatCompareReport(res.withoutClineFast, res.withClineFast)}
+`
+        );
+      }
+    }
+    if (splitCodeMode) {
+      const cm = await analyzeCodeModeComparison(targets, {
+        recent,
+        sinceMs: Number.isFinite(sinceMs) ? sinceMs : void 0,
+        untilMs: Number.isFinite(untilMs) ? untilMs : void 0,
+        modelFilter,
+        hooksLogPath
+      });
+      process.stdout.write(
+        `
+${formatMetricsReport("cline-fast Standard (without run_script)", cm.standardFast)}
+
+${formatMetricsReport("cline-fast With Code Mode (run_script)", cm.withCodeMode)}
+`
+      );
+      if (cm.standardFast.sessions > 0 && cm.withCodeMode.sessions > 0) {
+        process.stdout.write(
+          `
+${formatCompareReport(cm.standardFast, cm.withCodeMode)}
 `
         );
       }

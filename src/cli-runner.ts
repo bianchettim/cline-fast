@@ -12,6 +12,7 @@ import {
   type ReadSlicesInput,
 } from "./tools/read-slices.js";
 import { runChecks, type RunChecksInput } from "./tools/run-checks.js";
+import { runScript, type RunScriptInput } from "./tools/code-mode.js";
 import { detectUtf16Bom, resolvePath } from "./utils/fs-utils.js";
 import { DEFAULT_INLINE_MAX_BYTES } from "./utils/output-filter.js";
 import { resolveClineFastConfig } from "./utils/profile.js";
@@ -21,7 +22,8 @@ export type CliCanonicalTool =
   | "quick_outline"
   | "read_slices"
   | "apply_edits"
-  | "run_checks";
+  | "run_checks"
+  | "run_script";
 
 export interface CliIo {
   stdin?: NodeJS.ReadableStream & { isTTY?: boolean };
@@ -46,6 +48,8 @@ const TOOL_ALIASES: Record<string, CliCanonicalTool> = {
   check: "run_checks",
   checks: "run_checks",
   run_checks: "run_checks",
+  script: "run_script",
+  run_script: "run_script",
 };
 
 export function resolveCliToolAlias(name: string | undefined): CliCanonicalTool | null {
@@ -71,6 +75,7 @@ export function formatCliUsage(): string {
     "                          (modifiers before a query scope only to that query; trailing modifiers apply to all)",
     "  check   | run_checks    <cmd...> [--compact|--full] [--concurrency <N>] [--timeout <sec>]",
     "  edit    | apply_edits   [--best-effort] [--dry-run] [--diff] [--verify <cmd>] (JSON via --json, --file/--from-file, or stdin)",
+    "  script  | run_script    [--code <js>] [--timeout <sec>] (JS file via --file/--from-file, JSON, or stdin)",
     "",
     "JSON input (works for every command using the exact tool schema):",
     "  --json '<json>'         Pass tool arguments JSON object (or shorthand array) inline",
@@ -292,6 +297,7 @@ const VALUE_LONG_FLAGS = new Set([
   "--verify",
   "--verify-timeout",
   "--max-verify-chars",
+  "--code",
 ]);
 
 const VALID_FLAGS_HINT: Record<CliCanonicalTool, string> = {
@@ -303,12 +309,15 @@ const VALID_FLAGS_HINT: Record<CliCanonicalTool, string> = {
     "--cwd --best-effort --dry-run --diff --verify --verify-timeout --max-verify-chars --max-chars --json --file --from-file --stdin",
   run_checks:
     "--cwd --compact --full --output-mode --concurrency --timeout --max-chars --json --file --from-file --stdin",
+  run_script:
+    "--cwd --code --timeout --max-chars --json --file --from-file --stdin",
 };
 
 interface ParsedCliOptions {
   showHelp: boolean;
   cwd?: string;
   maxChars?: number;
+  codeRaw?: string;
   jsonRaw?: string;
   inputFile?: string;
   explicitStdin: boolean;
@@ -563,6 +572,15 @@ function parseToolFlags(tool: CliCanonicalTool, rawArgs: string[]): ParsedCliOpt
         opts.maxVerifyChars = parseIntFlag(arg, consumeValue());
         continue;
       }
+    } else if (tool === "run_script") {
+      if (arg === "--code") {
+        opts.codeRaw = consumeValue();
+        continue;
+      }
+      if (arg === "--timeout") {
+        opts.timeoutSec = parseIntFlag(arg, consumeValue());
+        continue;
+      }
     }
 
     if (arg.startsWith("-")) {
@@ -602,7 +620,7 @@ export async function runClineFastCli(
   const tool = resolveCliToolAlias(cmdArg);
   if (!tool) {
     stderr.write(
-      `Error: unknown --cli command '${cmdArg}'. Expected one of: search, outline, slice, edit, check (or --help).\n`,
+      `Error: unknown --cli command '${cmdArg}'. Expected one of: search, outline, slice, edit, check, script (or --help).\n`,
     );
     return 1;
   }
@@ -624,6 +642,7 @@ export async function runClineFastCli(
     opts.positionals.length > 0 ||
     opts.searchQueries.length > 0 ||
     opts.outlineFiles.length > 0 ||
+    opts.codeRaw !== undefined ||
     opts.trailingSearchType !== undefined ||
     Object.keys(opts.trailingSearchMods).length > 0;
 
@@ -717,7 +736,11 @@ export async function runClineFastCli(
       if (!fileText) {
         throw new Error(`--file payload is empty: ${opts.inputFile}`);
       }
-      jsonInput = parseJsonPayload(fileText, tool);
+      if (tool === "run_script" && /\.(?:m?js|cjs|ts)$/i.test(opts.inputFile)) {
+        jsonInput = { code: fileText };
+      } else {
+        jsonInput = parseJsonPayload(fileText, tool);
+      }
     } else if (opts.explicitStdin || !hasShorthandArgs) {
       const stdinText = (await readStdinText(stdin, opts.explicitStdin))
         .replace(/^\uFEFF/, "")
@@ -846,6 +869,32 @@ export async function runClineFastCli(
         : {}),
     };
     result = await runApplyEdits(payload, { maxBytes, budgetSec });
+  } else if (tool === "run_script") {
+    let payload: RunScriptInput;
+    if (jsonInput) {
+      payload = {
+        ...(jsonInput as unknown as RunScriptInput),
+        cwd: effectiveCwd,
+        ...(opts.timeoutSec !== undefined ? { timeoutSec: opts.timeoutSec } : {}),
+        ...(opts.maxChars !== undefined ? { maxChars: opts.maxChars } : {}),
+      };
+    } else if (opts.codeRaw !== undefined) {
+      payload = {
+        cwd: effectiveCwd,
+        code: opts.codeRaw,
+        ...(opts.timeoutSec !== undefined ? { timeoutSec: opts.timeoutSec } : {}),
+        ...(opts.maxChars !== undefined ? { maxChars: opts.maxChars } : {}),
+      };
+    } else {
+      stderr.write(
+        "Error: 'script' requires JS code via --code <js>, --file <script.js>, --json, or stdin.\n",
+      );
+      return 1;
+    }
+    result = await runScript(payload, {
+      maxBytes,
+      budgetSec: Math.min(budgetSec, 120),
+    });
   } else {
     let payload: RunChecksInput;
     if (jsonInput) {

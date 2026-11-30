@@ -44,6 +44,7 @@ function main(): void {
     profile: cliParsed.profile,
     schemaCompat: cliParsed.schemaCompat,
     maxBytes: cliParsed.maxBytes,
+    codeMode: cliParsed.codeMode,
     tools: cliParsed.tools,
   });
   let flushing = false;

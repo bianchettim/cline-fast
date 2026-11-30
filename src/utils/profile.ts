@@ -3,12 +3,17 @@ import fsSync from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-export const ALL_TOOLS = [
+export const CORE_TOOLS = [
   "batch_search",
   "apply_edits",
   "read_slices",
   "quick_outline",
   "run_checks",
+] as const;
+
+export const ALL_TOOLS = [
+  ...CORE_TOOLS,
+  "run_script",
 ] as const;
 
 export type ClineFastToolName = (typeof ALL_TOOLS)[number];
@@ -27,6 +32,7 @@ export interface ProfileDefaults {
   pluginBudgetSec: number;
   mcpBudgetSec: number;
   snapshotEnabled: boolean;
+  codeMode: boolean;
 }
 
 export const PROFILE_DEFAULTS: Record<ClineFastProfileName, ProfileDefaults> = {
@@ -40,6 +46,7 @@ export const PROFILE_DEFAULTS: Record<ClineFastProfileName, ProfileDefaults> = {
     pluginBudgetSec: 150,
     mcpBudgetSec: 50,
     snapshotEnabled: true,
+    codeMode: false,
   },
   "ollama-96k": {
     profile: "ollama-96k",
@@ -51,6 +58,7 @@ export const PROFILE_DEFAULTS: Record<ClineFastProfileName, ProfileDefaults> = {
     pluginBudgetSec: 150,
     mcpBudgetSec: 50,
     snapshotEnabled: true,
+    codeMode: false,
   },
   standard: {
     profile: "standard",
@@ -62,6 +70,7 @@ export const PROFILE_DEFAULTS: Record<ClineFastProfileName, ProfileDefaults> = {
     pluginBudgetSec: 150,
     mcpBudgetSec: 50,
     snapshotEnabled: true,
+    codeMode: false,
   },
 };
 
@@ -75,12 +84,22 @@ export interface ClineFastUserConfig {
   pluginBudgetSec?: number;
   mcpBudgetSec?: number;
   snapshotEnabled?: boolean;
+  codeMode?: boolean;
   tools?: ClineFastToolName[];
 }
 
 export interface ResolvedClineFastConfig extends ProfileDefaults {
   tools?: Set<ClineFastToolName>;
   configSource: "default" | "global" | "workspace" | "env";
+}
+
+export function resolveEnabledTools(
+  config: Pick<ResolvedClineFastConfig, "tools" | "codeMode">,
+  overrideTools?: ReadonlySet<ClineFastToolName>,
+): Set<ClineFastToolName> {
+  const explicit = overrideTools ?? config.tools;
+  if (explicit) return new Set(explicit);
+  return new Set<ClineFastToolName>(config.codeMode ? ALL_TOOLS : CORE_TOOLS);
 }
 
 export function getClineHomeDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -217,6 +236,7 @@ function mergeConfigLayer(
   if (profile) {
     next = {
       ...PROFILE_DEFAULTS[profile],
+      codeMode: next.codeMode,
       tools: next.tools,
       configSource: sourceTag,
     };
@@ -237,6 +257,8 @@ function mergeConfigLayer(
   if (mcpBudgetSec !== undefined) next.mcpBudgetSec = mcpBudgetSec;
   const snapshotEnabled = parseBooleanValue(layer.snapshotEnabled);
   if (snapshotEnabled !== undefined) next.snapshotEnabled = snapshotEnabled;
+  const codeMode = parseBooleanValue(layer.codeMode);
+  if (codeMode !== undefined) next.codeMode = codeMode;
 
   if (Array.isArray(layer.tools)) {
     const valid = layer.tools.filter(
@@ -265,6 +287,7 @@ function applyEnvLayer(
   if (envProfile) {
     next = {
       ...PROFILE_DEFAULTS[envProfile],
+      codeMode: next.codeMode,
       tools: next.tools,
       configSource: "env",
     };
@@ -299,6 +322,11 @@ function applyEnvLayer(
   const mcpBudgetSec = clampBoundedInt(env.CLINE_FAST_MCP_BUDGET_SEC, 10, 300);
   if (mcpBudgetSec !== undefined) {
     next.mcpBudgetSec = mcpBudgetSec;
+    touched = true;
+  }
+  const codeMode = parseBooleanValue(env.CLINE_FAST_CODE_MODE);
+  if (codeMode !== undefined) {
+    next.codeMode = codeMode;
     touched = true;
   }
   const envTools = env.CLINE_FAST_TOOLS?.trim();

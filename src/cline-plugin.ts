@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { runApplyEdits, type ApplyEditsInput } from "./tools/apply-edits.js";
 import { runBatchSearch, type BatchSearchInput } from "./tools/batch-search.js";
+import { runScript, type RunScriptInput } from "./tools/code-mode.js";
 import {
   runQuickOutline,
   runReadSlices,
@@ -251,6 +252,13 @@ export function createClineFastPlugin(
               res = await runReadSlices(args as unknown as ReadSlicesInput, {
                 maxBytes: config.maxBytes,
               });
+            } else if (def.name === "run_script") {
+              res = await runScript(args as unknown as RunScriptInput, {
+                maxBytes: config.maxBytes,
+                budgetSec: Math.min(config.pluginBudgetSec, 120),
+                signal: toolCtx?.signal,
+                env,
+              });
             } else {
               res = await runChecks(
                 args as unknown as RunChecksInput,
@@ -272,7 +280,7 @@ export function createClineFastPlugin(
 
       // Compute rules + workspace snapshot ONCE during setup() so the system prompt
       // remains byte-identical across turns (maximizing Ollama KV cache reuse).
-      const ruleSections: string[] = [renderRoutingRules(config)];
+      const ruleSections: string[] = [renderRoutingRules(config, sessionState.enabledTools)];
       for (const snippet of localRuleSnippets) {
         ruleSections.push(snippet);
       }
@@ -345,7 +353,7 @@ export function createClineFastPlugin(
             reply: [
               `cline-fast v${state.version} (plugin mode)`,
               `profile: ${state.config.profile} (source: ${state.config.configSource})`,
-              `limits: maxBytes=${state.config.maxBytes}, snapshotMaxBytes=${state.config.maxSnapshotBytes}, schemaCompat=${state.config.schemaCompat}, pluginBudgetSec=${state.config.pluginBudgetSec}s`,
+              `limits: maxBytes=${state.config.maxBytes}, snapshotMaxBytes=${state.config.maxSnapshotBytes}, schemaCompat=${state.config.schemaCompat}, pluginBudgetSec=${state.config.pluginBudgetSec}s, codeMode=${state.config.codeMode ? "on" : "off"}`,
               `tools (${state.enabledTools.length}): ${state.enabledTools.join(", ")}`,
               `workspace: ${state.workspaceRoot ?? "(none)"} (snapshot=${state.snapshotGenerated ? "injected" : "skipped"})`,
               updateLine,
