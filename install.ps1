@@ -29,6 +29,7 @@ $__cfState = @{ ExitCode = 0 }
   param(
     [string[]]$InputArgs = @(),
     [string]$ScriptRoot = "",
+    [bool]$IsFile = $false,
     [hashtable]$State
   )
 
@@ -36,7 +37,7 @@ $__cfState = @{ ExitCode = 0 }
   $defaultRepo = "https://github.com/bianchettim/cline-fast.git"
 
   if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
-    Write-Error "Node.js >= 22 is required. Install Node.js first: https://nodejs.org/"
+    Write-Error "Node.js >= 22 is required. Install Node.js first: https://nodejs.org/" -ErrorAction Continue
     $State.ExitCode = 1
     return
   }
@@ -52,7 +53,7 @@ $__cfState = @{ ExitCode = 0 }
   $nodeMajor = 0
   if ($nodeCheckExit -ne 0 -or -not [int]::TryParse($nodeMajorRaw, [ref]$nodeMajor) -or $nodeMajor -lt 22) {
     $nodeVer = (& node -v 2>$null | Out-String).Trim()
-    Write-Error "Node.js >= 22 is required (found $nodeVer)."
+    Write-Error "Node.js >= 22 is required (found $nodeVer)." -ErrorAction Continue
     $State.ExitCode = 1
     return
   }
@@ -75,6 +76,8 @@ $__cfState = @{ ExitCode = 0 }
       [string[]]$ForwardArgs,
       [hashtable]$RunState
     )
+    # Always build a >= 2 element [string[]] so Windows PowerShell 5.1 never
+    # unwraps a 1-element array to a scalar [string] and splats it char-by-char.
     $argList = New-Object 'System.Collections.Generic.List[string]'
     $argList.Add($InstallerPath)
     foreach ($fa in $ForwardArgs) {
@@ -92,48 +95,97 @@ $__cfState = @{ ExitCode = 0 }
     }
   }
 
-  # In `irm ... | iex`, $ScriptRoot is empty. Never infer a local plugin from the
-  # current workspace in that case, and verify plugin identity before running local scripts\install.mjs.
-  if (-not [string]::IsNullOrEmpty($ScriptRoot)) {
-    $localPkg = Join-Path $ScriptRoot "package.json"
-    $localInstaller = Join-Path $ScriptRoot "scripts\install.mjs"
-    if ((Test-Path -LiteralPath $localPkg) -and (Test-Path -LiteralPath $localInstaller)) {
-      $isClineFast = $false
-      try {
-        $pkgObj = Get-Content -LiteralPath $localPkg -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($null -ne $pkgObj -and [string]$pkgObj.name -eq "cline-fast") {
-          $isClineFast = $true
+  function Test-LocalClineFastRepo {
+    param(
+      [string]$Candidate
+    )
+    if ([string]::IsNullOrWhiteSpace($Candidate)) {
+      return $false
+    }
+    $pkgPath = Join-Path $Candidate "package.json"
+    $installerPath = Join-Path (Join-Path $Candidate "scripts") "install.mjs"
+    if (-not (Test-Path -LiteralPath $pkgPath -PathType Leaf) -or -not (Test-Path -LiteralPath $installerPath -PathType Leaf)) {
+      return $false
+    }
+    try {
+      $rawPkg = Get-Content -LiteralPath $pkgPath -Raw -Encoding UTF8 -ErrorAction Stop
+      if ([string]::IsNullOrWhiteSpace($rawPkg)) {
+        return $false
+      }
+      $trimmedPkg = $rawPkg.TrimStart([char]0xFEFF).TrimStart()
+      if (-not $trimmedPkg.StartsWith("{")) {
+        return $false
+      }
+      $pkgObj = ConvertFrom-Json -InputObject $trimmedPkg -ErrorAction Stop
+      if (-not ($pkgObj -is [pscustomobject])) {
+        return $false
+      }
+      foreach ($prop in $pkgObj.PSObject.Properties) {
+        if (($prop.Name -ceq "name") -and ($prop.Value -is [string]) -and ($prop.Value -ceq "cline-fast")) {
+          return $true
         }
-      } catch {
-        $isClineFast = $false
       }
-      if ($isClineFast) {
-        Invoke-NodeInstaller -InstallerPath $localInstaller -ForwardArgs $forwardArgs -RunState $State
-        return
-      }
+      return $false
+    } catch {
+      return $false
     }
   }
 
-  $homeDir = if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
-    $env:USERPROFILE
-  } elseif (-not [string]::IsNullOrWhiteSpace($HOME)) {
-    $HOME
+  # Never fall back to CWD when invoked via `irm ... | iex` ($IsFile is $false).
+  # Only trust a local scripts/install.mjs when running an explicit install.ps1 file
+  # whose sibling package.json strictly identifies name === "cline-fast".
+  if ($IsFile -and -not [string]::IsNullOrEmpty($ScriptRoot) -and (Test-LocalClineFastRepo -Candidate $ScriptRoot)) {
+    $localInstaller = Join-Path (Join-Path $ScriptRoot "scripts") "install.mjs"
+    Invoke-NodeInstaller -InstallerPath $localInstaller -ForwardArgs $forwardArgs -RunState $State
+    return
+  }
+
+  $isWin = ($PSVersionTable.PSVersion.Major -lt 6) -or $IsWindows
+  $userHome = if ($isWin) {
+    if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+      $env:USERPROFILE
+    } elseif ((-not [string]::IsNullOrWhiteSpace($env:HOMEDRIVE)) -and (-not [string]::IsNullOrWhiteSpace($env:HOMEPATH))) {
+      ($env:HOMEDRIVE + $env:HOMEPATH).Trim()
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:HOME)) {
+      $env:HOME
+    } else {
+      [Environment]::GetFolderPath('UserProfile')
+    }
+  } else {
+    if (-not [string]::IsNullOrWhiteSpace($env:HOME)) {
+      $env:HOME
+    } elseif (-not [string]::IsNullOrWhiteSpace($HOME)) {
+      $HOME
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+      $env:USERPROFILE
+    } else {
+      [Environment]::GetFolderPath('UserProfile')
+    }
+  }
+  $defaultTarget = if (-not [string]::IsNullOrWhiteSpace($userHome)) {
+    Join-Path $userHome (Join-Path ".cline" (Join-Path "plugins" "cline-fast"))
   } else {
     ""
   }
-  if ($hasSubcmd -and ($InputArgs[0] -ne "install") -and (-not [string]::IsNullOrWhiteSpace($homeDir))) {
-    $defaultTarget = Join-Path $homeDir ".cline\plugins\cline-fast"
-    $installedInstaller = Join-Path $defaultTarget "scripts\install.mjs"
-    if (Test-Path -LiteralPath $installedInstaller) {
-      Invoke-NodeInstaller -InstallerPath $installedInstaller -ForwardArgs $forwardArgs -RunState $State
-      return
-    }
+  $installedInstaller = if (-not [string]::IsNullOrEmpty($defaultTarget)) {
+    Join-Path (Join-Path $defaultTarget "scripts") "install.mjs"
+  } else {
+    ""
+  }
+  if ($hasSubcmd -and ($InputArgs[0] -ne "install") -and (-not [string]::IsNullOrEmpty($installedInstaller)) -and (Test-Path -LiteralPath $installedInstaller -PathType Leaf)) {
+    Invoke-NodeInstaller -InstallerPath $installedInstaller -ForwardArgs $forwardArgs -RunState $State
+    return
   }
 
-  $repoUrl = if ($env:CLINE_FAST_REPO) { $env:CLINE_FAST_REPO } else { $defaultRepo }
+  $repoUrl = if (-not [string]::IsNullOrWhiteSpace($env:CLINE_FAST_REPO)) { $env:CLINE_FAST_REPO.Trim() } else { $defaultRepo }
+  if ($repoUrl.StartsWith("-")) {
+    Write-Error "Invalid CLINE_FAST_REPO value: repository URL must not start with '-'." -ErrorAction Continue
+    $State.ExitCode = 1
+    return
+  }
 
   if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
-    Write-Error "git is required for remote installation."
+    Write-Error "git is required for remote installation." -ErrorAction Continue
     $State.ExitCode = 1
     return
   }
@@ -144,25 +196,25 @@ $__cfState = @{ ExitCode = 0 }
     $savedEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-      & git clone --depth 1 $repoUrl $tmpClone
+      & git clone --depth 1 -- $repoUrl $tmpClone
       $gitExit = $LASTEXITCODE
     } finally {
       $ErrorActionPreference = $savedEap
     }
     if ($gitExit -ne 0) {
-      Write-Error "git clone failed with exit code $gitExit."
+      Write-Error "git clone failed with exit code $gitExit." -ErrorAction Continue
       $State.ExitCode = $gitExit
       return
     }
 
-    $clonedInstaller = Join-Path $tmpClone "scripts\install.mjs"
+    $clonedInstaller = Join-Path (Join-Path $tmpClone "scripts") "install.mjs"
     Invoke-NodeInstaller -InstallerPath $clonedInstaller -ForwardArgs $forwardArgs -RunState $State
   } finally {
-    if (Test-Path $tmpClone) {
-      Remove-Item -Path $tmpClone -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $tmpClone) {
+      Remove-Item -LiteralPath $tmpClone -Recurse -Force -ErrorAction SilentlyContinue
     }
   }
-} -InputArgs $__cfRawArgs -ScriptRoot $__cfScriptRoot -State $__cfState
+} -InputArgs $__cfRawArgs -ScriptRoot $__cfScriptRoot -IsFile $__cfIsFile -State $__cfState
 
 $__cfFinalExit = $__cfState.ExitCode
 $__cfWasFile = $__cfIsFile

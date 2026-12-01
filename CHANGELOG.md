@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.3.0
+
+Includes **Local Code Mode (`run_script`)** plus ported core upgrades from `agy-fast` v0.3.4 adapted for Cline Desktop, Cline CLI, and local Ollama workflows:
+
+- **Opt-In Local Code Mode (`run_script`) & Routing Precedence**: added `src/tools/code-mode.ts` exposing a compact `fast.*` TypeScript API in rules and running async JS snippets in an isolated Node 22 child process (`--code-mode` hybrid 6-tool or `--tools run_script` code-mode-only A/B setup, `benchmark.mjs --split-code-mode`), plus clearer tool-precedence routing rules.
+- **Edit Reliability, Whitespace Diagnostics & Workspace Boundary (`apply_edits`)**:
+  - Added tab-vs-space, indentation width, trailing whitespace, and literal `→` tab-marker diagnostics with bounded scan windows for huge files (`detectWhitespaceMismatchHint`).
+  - Rejected self-overlapping targets unless `replaceAll: true`.
+  - Defaulted writes and `verify.cwd` to the workspace `cwd` boundary (opt out via `CLINE_FAST_ALLOW_OUTSIDE_CWD=1`).
+  - Added in-process serialized commits, pre-write staleness/symlink swap detection, and explicit rollback-failure reporting.
+  - Surfaced inline verify failures immediately on line 1 (`[VERIFY FAIL/TIMEOUT/ERROR — fix before proceeding]`).
+- **Python Decorator Outlines & Read-Only UTF-16 Decoding (`quick_outline`, `read_slices`)**: added decorator metadata extraction (`@dataclass`, `@pytest.fixture`, Flask/FastAPI route decorators, PEP 614/701 f-string handling) and read-only UTF-16 LE/BE decoding with lone-surrogate replacement (`readTextFile(..., { decodeUtf16: true })`).
+- **Cleaner Test Output Folding (`run_checks`, `output-filter`)**: folded noisy pytest dot/verbose pass progress and `node --test` summary blocks, preserved `Error`/`Exception`/`ExceptionGroup` root-cause headers, fixed the ReDoS-prone `.py::` test path regex, and introduced adaptive 1-line passing summaries (`shrinkPassBlocks`).
+- **Supply-Chain & Update Security (`updater`)**: defaulted background `autoUpdate` to `"notify"`, peeled annotated tags (`^{}`), pinned observed release tags in `knownTagCommits` to detect tag hijacking, verified cloned `HEAD` fail-closed, forced LF checkouts (`core.autocrlf=false core.eol=lf`), added optional `SHA256SUMS.txt` verification (`CLINE_FAST_REQUIRE_CHECKSUMS=1`), and surfaced `compareUrl` in update output.
+- **Installer CLI Shims & Hardening (`install.mjs`, `install.sh`, `install.ps1`)**: added `--bin-shim` and `--bin-shim-dir <dir>` to expose `cline-fast` and `cline-fast-mcp` on `PATH` (status checked in `doctor`, refreshed in `update`, cleanly removed on `uninstall`), added MCP-vs-CLI flag hints in `--cli`, and hardened Windows PowerShell `irm | iex` isolation.
+
 ## v0.2.0
 
 Ported core `agy-fast` v0.3.3 reliability, output-preservation, and ergonomics upgrades adapted for Cline Desktop & local Ollama workflows:

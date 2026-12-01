@@ -13,7 +13,11 @@ set -eu
 
 PLUGIN_NAME="cline-fast"
 DEFAULT_REPO="https://github.com/bianchettim/cline-fast.git"
-DEFAULT_TARGET="${HOME:+${HOME}/.cline/plugins/${PLUGIN_NAME}}"
+if [ -n "${HOME:-}" ]; then
+  DEFAULT_TARGET="${HOME}/.cline/plugins/${PLUGIN_NAME}"
+else
+  DEFAULT_TARGET=""
+fi
 
 if ! command -v node >/dev/null 2>&1; then
   echo "Error: Node.js >= 22 is required. Install Node.js first: https://nodejs.org/" >&2
@@ -33,6 +37,9 @@ case "${1:-}" in
     ;;
 esac
 
+# In `curl ... | sh`, $0 is the shell name rather than the installer path.
+# Never infer a local plugin from the current workspace in that case.
+# Explicit paths and `sh install.sh` remain supported on macOS / Linux.
 SCRIPT_DIR=""
 case "$0" in
   */*|*.sh)
@@ -46,6 +53,8 @@ case "$0" in
     ;;
 esac
 
+# Verify plugin identity before running a local scripts/install.mjs. A different
+# plugin in the current workspace must never be mistaken for cline-fast.
 if [ -n "$SCRIPT_DIR" ] &&
    [ -f "${SCRIPT_DIR}/package.json" ] &&
    [ -f "${SCRIPT_DIR}/scripts/install.mjs" ] &&
@@ -57,10 +66,12 @@ if [ -n "$SCRIPT_DIR" ] &&
   fi
 fi
 
+# Allow running doctor/status/uninstall directly against an existing install
 if [ "${HAS_SUBCMD}" -eq 1 ] && [ "${1:-}" != "install" ] && [ -n "${DEFAULT_TARGET}" ] && [ -f "${DEFAULT_TARGET}/scripts/install.mjs" ]; then
   exec node "${DEFAULT_TARGET}/scripts/install.mjs" "$@"
 fi
 
+# Remote clone mode when executed via pipe (e.g. curl -fsSL ... | sh)
 REPO_URL="${CLINE_FAST_REPO:-${DEFAULT_REPO}}"
 
 if ! command -v git >/dev/null 2>&1; then

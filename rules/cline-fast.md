@@ -15,4 +15,5 @@ Always prefer `cline-fast` tools over built-in `search_codebase`, `editor`, or r
 3. **Inspect spill footers instead of re-running**: when truncated output ends with `Full output saved: <path>`, inspect that file via `read_files(start_line, end_line)` or `batch_search`.
 4. **Do not re-read unchanged files across turns**: reuse facts you already inspected; during long audits or refactors, write key findings and line numbers to a scratch note file so context compaction does not trigger repeated full-file reads.
 5. **Use the workspace snapshot**: check the `[cline-fast workspace snapshot]` when present before running directory listings or `git status`.
-6. **Local Ollama / single-slot GPU hygiene**: avoid `spawn_agent` or teams for routine searches/edits (serializes GPU and evicts parent KV cache); batch locally instead to delay context compaction.
+6. **Respect read-only Plan Mode & `cwd` boundary**: use search/outline/read only in Plan Mode; `apply_edits` rejects writes outside `cwd` unless `CLINE_FAST_ALLOW_OUTSIDE_CWD=1`.
+7. **Local Ollama / single-slot GPU hygiene**: avoid `spawn_agent` or teams for routine searches/edits (serializes GPU and evicts parent KV cache); batch locally instead to delay context compaction.

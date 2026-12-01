@@ -27,7 +27,7 @@ import {
   type SchemaCompatMode,
 } from "./utils/profile.js";
 
-const SERVER_VERSION = "0.2.0";
+const SERVER_VERSION = "0.3.0";
 const DEFAULT_PLUGIN_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "..",

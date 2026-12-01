@@ -182,4 +182,40 @@ describe("cline-fast --cli direct runner", () => {
       await fs.rm(cliDir, { recursive: true, force: true });
     }
   });
+
+  it("emits actionable misuse hints for MCP-vs-CLI flag mix-ups (including --flag=value)", async () => {
+    const spaceCases: Array<[string[], RegExp]> = [
+      [["slice", "--lineRanges", "src/math.ts:1-2"], /Pass ranges as positional args instead/],
+      [["slice", "--outlines", "src/math.ts"], /Use --outline <file> \(repeatable\) instead of --outlines/],
+      [["outline", "--paths", "src/math.ts"], /Pass file paths as positional args instead/],
+      [["edit", "--edits", "[]"], /Pass edits via UTF-8 JSON using --from-file/],
+      [["check", "--commands", "echo ok"], /Pass commands as positional args instead/],
+      [["search", "--queries", "[]"], /Pass queries via --text\/--regex\/--glob\/--fuzzy\/--git flags/],
+    ];
+    for (const [args, pattern] of spaceCases) {
+      const res = await runCliSubprocess(args, { cwd: tmpDir });
+      assert.equal(res.code, 1, `expected exit 1 for ${args.join(" ")}`);
+      assert.match(res.stderr, pattern);
+    }
+
+    const equalsCases: Array<[string[], RegExp]> = [
+      [["slice", "--lineRanges=src/math.ts:1-2"], /Pass ranges as positional args instead/],
+      [["slice", "--outlines=src/math.ts"], /Use --outline <file> \(repeatable\) instead of --outlines/],
+      [["outline", "--files=src/math.ts"], /Pass file paths as positional args instead/],
+      [["outline", "--PATH=src/math.ts"], /Pass file paths as positional args instead/],
+      [["edit", "--edits=[]"], /Pass edits via UTF-8 JSON using --from-file/],
+      [["check", "--commands=echo ok"], /Pass commands as positional args instead/],
+      [["search", "--queries=[]"], /Pass queries via --text\/--regex\/--glob\/--fuzzy\/--git flags/],
+    ];
+    for (const [args, pattern] of equalsCases) {
+      const res = await runCliSubprocess(args, { cwd: tmpDir });
+      assert.equal(res.code, 1, `expected exit 1 for ${args.join(" ")}`);
+      assert.match(res.stderr, pattern);
+    }
+
+    const unknownSlice = await runCliSubprocess(["slice", "--definitely-unknown"], { cwd: tmpDir });
+    assert.equal(unknownSlice.code, 1);
+    assert.match(unknownSlice.stderr, /Unknown option '--definitely-unknown' for 'read_slices'\. Valid flags:/);
+    assert.doesNotMatch(unknownSlice.stderr, /Pass .* instead|Use --outline/);
+  });
 });

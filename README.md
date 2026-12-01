@@ -96,10 +96,14 @@ node scripts/install.mjs config --profile ollama-64k
 4. **`apply_edits`** — Atomic multi-hunk & multi-file edits (up to **50 files**), safe `<=50`-line unique drift auto-recovery, compact `+-2`-line `diff: true` output, optional `bestEffort: true` per-file commits, and inline `verify` (with automatic spill-on-overflow).
 5. **`run_checks`** — Run up to **12 build/lint/test commands** concurrently with `compact` (default, head-tail folded failures) or `full` output and automatic spill-on-overflow (`Full output saved:` footer under `~/.cline/cache/cline-fast/spills/`, disable via `CLINE_FAST_SPILL=0`).
 
-For scripts and subagents, invoke any tool directly via `--cli` (supporting inline `--json`, `--file`/`--from-file <path>`, `--stdin`, and `--diff` on `edit`):
+For scripts and subagents, invoke any tool directly via `--cli` (supporting inline `--json`, `--file`/`--from-file <path>`, `--stdin`, `--diff` on `edit`, and `--bin-shim` to expose `cline-fast` & `cline-fast-mcp` on `PATH`):
 
 ```bash
 node /path/to/cline-fast/dist/mcp-server.mjs --cli --help
+# Or install PATH shims (~/.local/bin or ~/bin) and run directly:
+node scripts/install.mjs install --bin-shim
+cline-fast doctor
+cline-fast-mcp --cli search --text foo
 ```
 
 ---
@@ -149,7 +153,8 @@ Tracks `turns / 10 actions`, `singleToolRatio`, batching factor, **Ollama KV-cac
 
 ```bash
 node scripts/install.mjs doctor
-node scripts/install.mjs update --check
+node scripts/install.mjs install --bin-shim   # optional: expose `cline-fast` & `cline-fast-mcp` on PATH
+node scripts/install.mjs update --check       # `CLINE_FAST_REQUIRE_CHECKSUMS=1` enforces SHA256SUMS.txt
 node scripts/install.mjs uninstall
 ```
 

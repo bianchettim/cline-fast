@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { promises as fs } from "node:fs";
 import os from "node:os";
@@ -6,16 +7,23 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { after, before, describe, it } from "node:test";
 import {
+  buildGithubCompareUrl,
   buildGithubReleaseUrl,
   compareSemver,
   consumeSnapshotUpdateNotice,
+  detectTagHijack,
   extractGithubSlug,
   getUpdaterPaths,
+  parseSha256Sums,
   pickLatestSemverTag,
+  readInstalledVersion,
+  readUpdateState,
+  resolveUpdaterSettings,
   runPluginUpdate,
   shouldTriggerBackgroundCheck,
   skipUpdateVersion,
   UPDATER_RUNTIME_FILES,
+  verifyStagedChecksums,
 } from "../src/utils/updater-core.js";
 
 function git(cwd: string, args: string[]) {
@@ -168,5 +176,178 @@ describe("cline-fast updater", () => {
     } finally {
       await fs.rm(isoRoot, { recursive: true, force: true });
     }
+  });
+
+  it("defaults autoUpdate to notify, defends against tag hijacking, peels annotated tags, and verifies SHA256SUMS.txt", async () => {
+    const peeled = pickLatestSemverTag(
+      [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/tags/v0.2.0",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb refs/tags/v0.2.0^{}",
+      ].join("\n"),
+    );
+    assert.deepEqual(peeled, {
+      tag: "v0.2.0",
+      version: "0.2.0",
+      commitSha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      tagObjectSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    });
+
+    assert.equal(
+      buildGithubCompareUrl("https://github.com/bianchettim/cline-fast.git", "0.2.0", "v0.3.0"),
+      "https://github.com/bianchettim/cline-fast/compare/v0.2.0...v0.3.0",
+    );
+    assert.equal(
+      buildGithubCompareUrl("https://github.com/bianchettim/cline-fast.git", "0.3.0", "v0.3.0"),
+      undefined,
+    );
+
+    const shaA = "1111111111111111111111111111111111111111";
+    const shaB = "2222222222222222222222222222222222222222";
+    const tagObjA = "3333333333333333333333333333333333333333";
+    const tagObjB = "4444444444444444444444444444444444444444";
+    assert.equal(detectTagHijack({ knownTagCommits: { "v0.5.0": shaA } }, "v0.5.0", shaA), null);
+    assert.match(
+      detectTagHijack({ knownTagCommits: { "v0.5.0": shaA } }, "v0.5.0", shaB, tagObjA) ?? "",
+      /possible tag hijack or force re-tag/i,
+    );
+    assert.equal(
+      detectTagHijack(
+        { latestRef: "v0.5.0", lastAppliedVersion: "0.5.0", lastAppliedCommit: tagObjA },
+        "v0.5.0",
+        shaA,
+        tagObjA,
+      ),
+      null,
+    );
+    assert.match(
+      detectTagHijack(
+        { latestRef: "v0.5.0", lastAppliedVersion: "0.5.0", lastAppliedCommit: tagObjA },
+        "v0.5.0",
+        shaB,
+        tagObjB,
+      ) ?? "",
+      /possible tag hijack or force re-tag/i,
+    );
+
+    const hijackBare = path.join(rootTmp, "hijack-origin.git");
+    const hijackWork = path.join(rootTmp, "hijack-work");
+    await fs.mkdir(hijackBare, { recursive: true });
+    await fs.mkdir(hijackWork, { recursive: true });
+    git(hijackBare, ["init", "--bare"]);
+    const hijackRepoUrl = pathToFileURL(hijackBare).href;
+
+    git(hijackWork, ["init", "-b", "main"]);
+    git(hijackWork, ["config", "user.email", "test@example.com"]);
+    git(hijackWork, ["config", "user.name", "Test"]);
+    git(hijackWork, ["remote", "add", "origin", hijackRepoUrl]);
+
+    await seedPluginTree(hijackWork, "0.5.0");
+    git(hijackWork, ["add", "."]);
+    git(hijackWork, ["commit", "-m", "release v0.5.0"]);
+    git(hijackWork, ["tag", "-a", "v0.5.0", "-m", "v0.5.0"]);
+    git(hijackWork, ["push", "origin", "main", "--tags"]);
+    const legitCommit = git(hijackWork, ["rev-parse", "HEAD"]).trim();
+
+    const hijackHome = path.join(rootTmp, "hijack-home");
+    const targetPlugin = path.join(hijackHome, ".cline", "plugins", "cline-fast");
+    const targetCache = path.join(hijackHome, ".cline", "cache", "cline-fast");
+    await seedPluginTree(targetPlugin, "0.2.0");
+    const hijackEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: hijackHome,
+      USERPROFILE: hijackHome,
+      CLINE_FAST_CACHE_DIR: targetCache,
+      CLINE_FAST_REPO: hijackRepoUrl,
+    };
+
+    const defaultSettings = await resolveUpdaterSettings(hijackEnv);
+    assert.equal(defaultSettings.mode, "notify");
+    const bgDefaultRes = await runPluginUpdate({
+      pluginDir: targetPlugin,
+      background: true,
+      env: hijackEnv,
+    });
+    assert.equal(bgDefaultRes.status, "available");
+    assert.equal(bgDefaultRes.commitSha, legitCommit);
+    assert.equal(await readInstalledVersion(targetPlugin), "0.2.0");
+    assert.equal((await readUpdateState(hijackEnv, targetPlugin)).knownTagCommits?.["v0.5.0"], legitCommit);
+
+    const sumLines = [
+      "# cline-fast release checksums",
+      "# tag: v0.5.0",
+      `# commit: ${legitCommit}`,
+    ];
+    for (const rel of UPDATER_RUNTIME_FILES) {
+      const digest = crypto
+        .createHash("sha256")
+        .update(await fs.readFile(path.join(hijackWork, rel)))
+        .digest("hex");
+      sumLines.push(`${digest}  ${rel}`);
+    }
+    const validSums = `${sumLines.join("\n")}\n`;
+
+    assert.throws(() => parseSha256Sums(`${"a".repeat(64)}  ../escape.js\n`), /Unsafe relative path/);
+    const okSums = await verifyStagedChecksums(hijackWork, validSums, {
+      tag: "v0.5.0",
+      commitSha: legitCommit,
+    });
+    assert.equal(okSums.ok, true);
+    assert.equal(okSums.verifiedCount, UPDATER_RUNTIME_FILES.length);
+
+    const tamperedSums = validSums.replace(
+      /^[0-9a-f]{64}  dist\/mcp-server\.mjs$/m,
+      `${"0".repeat(64)}  dist\/mcp-server\.mjs`,
+    );
+    const liveTamper = await runPluginUpdate({
+      pluginDir: targetPlugin,
+      env: hijackEnv,
+      checksumsText: tamperedSums,
+    });
+    assert.equal(liveTamper.status, "error");
+    assert.match(liveTamper.message, /checksum mismatch/i);
+
+    const requireMissing = await runPluginUpdate({
+      pluginDir: targetPlugin,
+      env: { ...hijackEnv, CLINE_FAST_REQUIRE_CHECKSUMS: "1" },
+    });
+    assert.equal(requireMissing.status, "error");
+    assert.match(requireMissing.message, /CLINE_FAST_REQUIRE_CHECKSUMS=1/);
+
+    const crlfHome = path.join(rootTmp, "hijack-valid-home");
+    const validTargetPlugin = path.join(crlfHome, ".cline", "plugins", "cline-fast");
+    const crlfGitConfig = path.join(crlfHome, ".gitconfig");
+    await seedPluginTree(validTargetPlugin, "0.2.0");
+    await fs.writeFile(crlfGitConfig, "[safe]\n\tdirectory = *\n[core]\n\tautocrlf = true\n", "utf8");
+    const crlfEnv: NodeJS.ProcessEnv = {
+      ...hijackEnv,
+      HOME: crlfHome,
+      USERPROFILE: crlfHome,
+      GIT_CONFIG_GLOBAL: crlfGitConfig,
+      CLINE_FAST_CACHE_DIR: path.join(crlfHome, ".cline", "cache", "cline-fast"),
+    };
+    const validUpd = await runPluginUpdate({
+      pluginDir: validTargetPlugin,
+      env: crlfEnv,
+      checksumsText: validSums,
+    });
+    assert.equal(validUpd.status, "updated");
+    assert.equal(validUpd.checksumVerified, true);
+    assert.match(validUpd.message, /SHA-256 verified/);
+    assert.equal(await readInstalledVersion(validTargetPlugin), "0.5.0");
+
+    await fs.writeFile(path.join(hijackWork, "rules", "cline-fast.md"), "# hijacked rules\n", "utf8");
+    git(hijackWork, ["add", "."]);
+    git(hijackWork, ["commit", "-m", "hijacked commit"]);
+    git(hijackWork, ["tag", "-fa", "v0.5.0", "-m", "hijacked v0.5.0"]);
+    git(hijackWork, ["push", "-f", "origin", "refs/tags/v0.5.0"]);
+
+    const hijackedCheck = await runPluginUpdate({
+      pluginDir: targetPlugin,
+      force: true,
+      env: hijackEnv,
+    });
+    assert.equal(hijackedCheck.status, "error");
+    assert.match(hijackedCheck.message, /possible tag hijack or force re-tag/i);
+    assert.equal(await readInstalledVersion(targetPlugin), "0.2.0");
   });
 });

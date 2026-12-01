@@ -9,6 +9,12 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SOURCE_ROOT = path.resolve(__dirname, "..");
 
 const PLUGIN_NAME = "cline-fast";
+const BIN_SHIM_MARKER = "cline-fast-bin-shim";
+const MAX_BIN_SHIM_WRAPPER_BYTES = 8 * 1024;
+const BIN_SHIM_SPECS = [
+  { name: "cline-fast", relTarget: path.join("scripts", "install.mjs") },
+  { name: "cline-fast-mcp", relTarget: path.join("dist", "mcp-server.mjs") },
+];
 const ALL_TOOLS = [
   "batch_search",
   "apply_edits",
@@ -143,6 +149,693 @@ function hasCommand(bin, env = process.env) {
   return !res.error && res.status === 0;
 }
 
+function toComparePath(p) {
+  const normalized = path.resolve(p);
+  return process.platform === "win32" || process.platform === "darwin"
+    ? normalized.toLowerCase()
+    : normalized;
+}
+
+function toCompareSegment(seg) {
+  return process.platform === "win32" || process.platform === "darwin"
+    ? seg.toLowerCase()
+    : seg;
+}
+
+function isLockedTargetError(err) {
+  const code = err?.code;
+  return code === "EACCES" || code === "EBUSY" || code === "EPERM" || code === "ETXTBSY";
+}
+
+async function lstatSafe(p, fsOps = fs) {
+  try {
+    return await fsOps.lstat(p);
+  } catch (err) {
+    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
+      return null;
+    }
+    throw err;
+  }
+}
+
+async function statSafe(p) {
+  try {
+    return await fs.stat(p);
+  } catch (err) {
+    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
+      return null;
+    }
+    throw err;
+  }
+}
+
+async function isDirSafe(p) {
+  const st = await statSafe(p);
+  return Boolean(st?.isDirectory());
+}
+
+async function canonicalizeExistingPath(p) {
+  const resolved = path.resolve(p);
+  const tail = [];
+  let cur = resolved;
+  while (true) {
+    try {
+      const real = await fs.realpath(cur);
+      return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
+    } catch (err) {
+      if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") {
+        return resolved;
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) {
+        return resolved;
+      }
+      tail.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+async function canonicalizeEntryComparePath(p) {
+  const resolved = path.resolve(p);
+  const stat = await lstatSafe(resolved);
+  if (stat && !stat.isSymbolicLink()) {
+    return toComparePath(await canonicalizeExistingPath(resolved));
+  }
+  const parent = path.dirname(resolved);
+  if (parent === resolved) {
+    return toComparePath(resolved);
+  }
+  const realParent = await canonicalizeExistingPath(parent);
+  return toComparePath(path.join(realParent, path.basename(resolved)));
+}
+
+function expandHomePrefix(rawPath, env = process.env) {
+  const trimmed = String(rawPath || "").trim();
+  if (!trimmed) return "";
+  const home = getHomeDir(env);
+  if (trimmed === "~") return home;
+  if (
+    trimmed.startsWith("~/") ||
+    (process.platform === "win32" && trimmed.startsWith("~\\"))
+  ) {
+    return path.join(home, trimmed.slice(2));
+  }
+  return trimmed;
+}
+
+function getDefaultBinShimDirs(env = process.env) {
+  const home = getHomeDir(env);
+  return [path.join(home, ".local", "bin"), path.join(home, "bin")];
+}
+
+async function parsePathEntries(env = process.env) {
+  const rawPath =
+    env.PATH || (process.platform === "win32" ? env.Path || "" : "");
+  const compareSet = new Set();
+  for (const raw of rawPath.split(path.delimiter)) {
+    let entry = raw.trim();
+    if (!entry) continue;
+    if (
+      process.platform === "win32" &&
+      entry.startsWith('"') &&
+      entry.endsWith('"') &&
+      entry.length >= 2
+    ) {
+      entry = entry.slice(1, -1).trim();
+    }
+    entry = expandHomePrefix(entry, env);
+    if (!entry || !path.isAbsolute(entry)) continue;
+    compareSet.add(toComparePath(await canonicalizeExistingPath(entry)));
+  }
+  return compareSet;
+}
+
+async function isDirOnPath(dirPath, pathCompareSet) {
+  const compare = toComparePath(await canonicalizeExistingPath(dirPath));
+  return pathCompareSet.has(compare);
+}
+
+function getBinShimFileName(baseName) {
+  return process.platform === "win32" ? `${baseName}.cmd` : baseName;
+}
+
+function escapePosixSingleQuoted(str) {
+  return String(str).replace(/'/g, "'\\''");
+}
+
+function renderPosixShimWrapper(targetScriptPath) {
+  const quotedTarget = `'${escapePosixSingleQuoted(targetScriptPath)}'`;
+  return [
+    "#!/usr/bin/env sh",
+    `# ${BIN_SHIM_MARKER}`,
+    `# cline-fast-target: ${JSON.stringify(targetScriptPath)}`,
+    `exec node ${quotedTarget} "$@"`,
+    "",
+  ].join("\n");
+}
+
+function toAsciiJsonString(str) {
+  return JSON.stringify(String(str)).replace(/[^\x20-\x7e]|[%!]/g, (ch) => {
+    return `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`;
+  });
+}
+
+function toWindowsCmdJsString(str) {
+  let out = "";
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (
+      code < 0x20 ||
+      code > 0x7e ||
+      code === 0x21 ||
+      code === 0x22 ||
+      code === 0x25 ||
+      code === 0x26 ||
+      code === 0x27 ||
+      code === 0x3c ||
+      code === 0x3e ||
+      code === 0x5c ||
+      code === 0x5e ||
+      code === 0x7c
+    ) {
+      out += `\\u${code.toString(16).padStart(4, "0")}`;
+    } else {
+      out += str[i];
+    }
+  }
+  return out;
+}
+
+function renderWindowsCmdShim(targetScriptPath) {
+  const raw = String(targetScriptPath);
+  if (/[\r\n\0"]/.test(raw)) {
+    throw new Error(`Unsafe character in Windows shim target path: ${raw}`);
+  }
+  if (/[^\x20-\x7e]/.test(raw)) {
+    const jsEscaped = toWindowsCmdJsString(raw);
+    const trampoline =
+      `const p='${jsEscaped}';` +
+      "process.argv=[process.argv[0],p,...process.argv.slice(1)];" +
+      "import('node:url').then(function(u){return import(u.pathToFileURL(p).href);})" +
+      ".catch(function(e){console.error(e);process.exit(1);});";
+    return [
+      `@rem ${BIN_SHIM_MARKER}`,
+      `@rem cline-fast-target: ${toAsciiJsonString(raw)}`,
+      "@setlocal DisableDelayedExpansion",
+      `@node -e "${trampoline}" -- %*`,
+      "",
+    ].join("\r\n");
+  }
+  const escaped = raw.replace(/%/g, "%%");
+  return [
+    `@rem ${BIN_SHIM_MARKER}`,
+    "@setlocal DisableDelayedExpansion",
+    `@node "${escaped}" %*`,
+    "",
+  ].join("\r\n");
+}
+
+function parseShimWrapper(content) {
+  const lines = content.split(/\r?\n/).map((l) => l.trim());
+  const hasMarker = lines.some(
+    (l) =>
+      /^#[ \t]*cline-fast-bin-shim$/i.test(l) ||
+      /^@?rem[ \t]+cline-fast-bin-shim$/i.test(l),
+  );
+  if (!hasMarker) {
+    return { hasMarker: false, targetPath: null };
+  }
+  for (const line of lines) {
+    const targetMetaMatch = /^(?:#|@?rem)[ \t]+cline-fast-target:/i.exec(line);
+    if (targetMetaMatch) {
+      const rawJson = line.slice(targetMetaMatch[0].length).trim();
+      try {
+        const parsed = JSON.parse(rawJson);
+        if (typeof parsed === "string" && parsed) {
+          return { hasMarker: true, targetPath: parsed };
+        }
+      } catch {
+        // Ignore malformed metadata line and continue checking command line
+      }
+    }
+    const cmdMatch = /^@?node[ \t]+"([^"]+)"[ \t]+%\*$/.exec(line);
+    if (cmdMatch) {
+      return { hasMarker: true, targetPath: cmdMatch[1].replace(/%%/g, "%") };
+    }
+    const evalMatch = /^@?node[ \t]+-e[ \t]+"const p='([^']+)';/.exec(line);
+    if (evalMatch) {
+      try {
+        const parsed = JSON.parse(`"${evalMatch[1]}"`);
+        if (typeof parsed === "string" && parsed) {
+          return { hasMarker: true, targetPath: parsed };
+        }
+      } catch {
+        // Ignore malformed trampoline path literal
+      }
+    }
+    if (line.startsWith("exec node '") && line.endsWith("' \"$@\"")) {
+      const inner = line.slice("exec node '".length, -"' \"$@\"".length);
+      return { hasMarker: true, targetPath: inner.replace(/'\\''/g, "'") };
+    }
+  }
+  return { hasMarker: true, targetPath: null };
+}
+
+function isInsideNodeModules(targetPath) {
+  if (!targetPath) return false;
+  const normalized = path.normalize(String(targetPath));
+  const segments = normalized.split(/[\\/]+/).filter(Boolean);
+  return segments.some((seg) => toCompareSegment(seg) === "node_modules");
+}
+
+function pathMatchesRelTarget(candidatePath, relTarget) {
+  const parts = relTarget.split(/[\\/]/);
+  if (parts.length !== 2) return false;
+  const fileName = path.basename(candidatePath);
+  const parentDir = path.dirname(candidatePath);
+  if (parentDir === candidatePath) return false;
+  const parentName = path.basename(parentDir);
+  return (
+    toCompareSegment(parentName) === toCompareSegment(parts[0]) &&
+    toCompareSegment(fileName) === toCompareSegment(parts[1])
+  );
+}
+
+async function inspectPluginDirOwnership(pluginRoot) {
+  const pkg = readJsonSafe(path.join(pluginRoot, "package.json"));
+  if (pkg && typeof pkg.name === "string") {
+    return pkg.name === PLUGIN_NAME ? "cline-fast" : "other";
+  }
+  return (await isDirSafe(pluginRoot)) ? "unknown-dir" : "missing";
+}
+
+async function inspectBinShim(binDir, spec) {
+  const fileName = getBinShimFileName(spec.name);
+  const shimPath = path.join(binDir, fileName);
+  const stat = await lstatSafe(shimPath);
+  if (!stat) {
+    return {
+      spec,
+      fileName,
+      shimPath,
+      status: "absent",
+      owned: false,
+      kind: null,
+      targetPath: null,
+      pluginDir: null,
+    };
+  }
+
+  if (stat.isSymbolicLink()) {
+    let linkTarget;
+    try {
+      linkTarget = await fs.readlink(shimPath);
+    } catch {
+      return {
+        spec,
+        fileName,
+        shimPath,
+        status: "foreign",
+        owned: false,
+        kind: "symlink",
+        targetPath: null,
+        pluginDir: null,
+      };
+    }
+    const resolvedTarget = path.resolve(path.dirname(shimPath), linkTarget);
+    if (!pathMatchesRelTarget(resolvedTarget, spec.relTarget)) {
+      return {
+        spec,
+        fileName,
+        shimPath,
+        status: "foreign",
+        owned: false,
+        kind: "symlink",
+        targetPath: resolvedTarget,
+        pluginDir: null,
+      };
+    }
+    const pluginDir = path.dirname(path.dirname(resolvedTarget));
+    const realPluginDir = await canonicalizeExistingPath(pluginDir);
+    const realTargetPath = await canonicalizeExistingPath(resolvedTarget);
+    if (
+      isInsideNodeModules(pluginDir) ||
+      isInsideNodeModules(realPluginDir) ||
+      isInsideNodeModules(realTargetPath)
+    ) {
+      return {
+        spec,
+        fileName,
+        shimPath,
+        status: "foreign",
+        owned: false,
+        kind: "symlink",
+        targetPath: resolvedTarget,
+        pluginDir: null,
+      };
+    }
+    const ownership = await inspectPluginDirOwnership(pluginDir);
+    if (ownership === "other" || ownership === "unknown-dir") {
+      return {
+        spec,
+        fileName,
+        shimPath,
+        status: "foreign",
+        owned: false,
+        kind: "symlink",
+        targetPath: resolvedTarget,
+        pluginDir: null,
+      };
+    }
+    const targetStat = await statSafe(resolvedTarget);
+    const isExecutable =
+      process.platform === "win32" ||
+      Boolean(targetStat && (targetStat.mode & 0o111) !== 0);
+    const ok = ownership === "cline-fast" && Boolean(targetStat?.isFile()) && isExecutable;
+    return {
+      spec,
+      fileName,
+      shimPath,
+      status: ok ? "ok" : "broken",
+      owned: true,
+      kind: "symlink",
+      targetPath: resolvedTarget,
+      pluginDir,
+    };
+  }
+
+  if (stat.isFile() && stat.size <= MAX_BIN_SHIM_WRAPPER_BYTES) {
+    let content = "";
+    try {
+      content = await fs.readFile(shimPath, "utf8");
+    } catch {
+      content = "";
+    }
+    const parsed = parseShimWrapper(content);
+    if (parsed.hasMarker) {
+      const targetPath = parsed.targetPath ? path.resolve(parsed.targetPath) : null;
+      const pluginDir =
+        targetPath && pathMatchesRelTarget(targetPath, spec.relTarget)
+          ? path.dirname(path.dirname(targetPath))
+          : null;
+      const targetStat = targetPath ? await statSafe(targetPath) : null;
+      const isWrapperExec =
+        process.platform === "win32" || (stat.mode & 0o111) !== 0;
+      const ok = Boolean(pluginDir && targetStat?.isFile() && isWrapperExec);
+      return {
+        spec,
+        fileName,
+        shimPath,
+        status: ok ? "ok" : "broken",
+        owned: true,
+        kind: "wrapper",
+        targetPath,
+        pluginDir,
+      };
+    }
+  }
+
+  return {
+    spec,
+    fileName,
+    shimPath,
+    status: "foreign",
+    owned: false,
+    kind: stat.isFile() ? "file" : "other",
+    targetPath: null,
+    pluginDir: null,
+  };
+}
+
+async function writeFileAtomicallyAsync(filePath, content, mode = null, fsOps = fs) {
+  const dir = path.dirname(filePath);
+  const base = path.basename(filePath);
+  const tmpPath = path.join(
+    dir,
+    `.${base}.cline-fast-tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+  );
+  try {
+    await fsOps.writeFile(tmpPath, content, "utf8");
+    if (mode !== null && process.platform !== "win32") {
+      await fsOps.chmod(tmpPath, mode);
+    }
+    try {
+      await fsOps.rename(tmpPath, filePath);
+    } catch (renameErr) {
+      const existingStat = await lstatSafe(filePath, fsOps);
+      if (existingStat?.isSymbolicLink()) {
+        try {
+          await fsOps.unlink(filePath);
+        } catch (unlinkErr) {
+          if (unlinkErr?.code !== "ENOENT") {
+            throw unlinkErr;
+          }
+        }
+        try {
+          await fsOps.rename(tmpPath, filePath);
+          return;
+        } catch {
+          const openFlags =
+            fsSync.constants.O_WRONLY |
+            fsSync.constants.O_CREAT |
+            fsSync.constants.O_EXCL;
+          const fh = await fsOps.open(filePath, openFlags, mode ?? 0o666);
+          try {
+            await fh.writeFile(content, "utf8");
+            if (mode !== null && process.platform !== "win32") {
+              await fh.chmod(mode);
+            }
+          } finally {
+            await fh.close();
+          }
+          return;
+        }
+      }
+      const isWinLockedRegularFile =
+        process.platform === "win32" &&
+        existingStat?.isFile() &&
+        (isLockedTargetError(renameErr) || renameErr?.code === "EACCES");
+      if (!isWinLockedRegularFile) {
+        throw renameErr;
+      }
+      await fsOps.copyFile(tmpPath, filePath);
+    }
+  } finally {
+    await fsOps.rm(tmpPath, { force: true }).catch(() => {});
+  }
+}
+
+async function createPosixSymlinkAtomically(targetPath, linkPath) {
+  const dir = path.dirname(linkPath);
+  const base = path.basename(linkPath);
+  const tmpLink = path.join(
+    dir,
+    `.${base}.cline-fast-tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+  );
+  try {
+    await fs.symlink(targetPath, tmpLink);
+    await fs.rename(tmpLink, linkPath);
+  } finally {
+    await fs.rm(tmpLink, { force: true }).catch(() => {});
+  }
+}
+
+async function installBinShims(resolvedPluginDir, opts, env = process.env) {
+  const quiet = Boolean(opts.json);
+  if (opts.project && !opts.binShimDir) {
+    if (!quiet) {
+      console.log(
+        "Note: skipped --bin-shim for --project install (pass --bin-shim-dir <dir> to install shims for a project-local plugin).",
+      );
+    }
+    return { attempted: false, binDir: null, installed: [], skipped: [] };
+  }
+
+  const pathCompareSet = await parsePathEntries(env);
+  let binDir = opts.binShimDir;
+  let onPath = false;
+  if (binDir) {
+    await fs.mkdir(binDir, { recursive: true });
+    onPath = await isDirOnPath(binDir, pathCompareSet);
+  } else {
+    const candidates = getDefaultBinShimDirs(env);
+    for (const candidate of candidates) {
+      if ((await isDirSafe(candidate)) && (await isDirOnPath(candidate, pathCompareSet))) {
+        binDir = candidate;
+        onPath = true;
+        break;
+      }
+    }
+    if (!binDir) {
+      if (!quiet) {
+        const existingCandidates = [];
+        for (const candidate of candidates) {
+          if (await isDirSafe(candidate)) {
+            existingCandidates.push(candidate);
+          }
+        }
+        const primaryDefault = candidates[0];
+        if (existingCandidates.length > 0) {
+          console.log(
+            `Note: skipped --bin-shim because ${existingCandidates.join(" / ")} is not on PATH.`,
+          );
+          console.log(
+            `      Add ${existingCandidates[0]} to PATH and re-run with --bin-shim, or pass --bin-shim-dir <dir>.`,
+          );
+        } else {
+          console.log(
+            `Note: skipped --bin-shim because no existing user bin directory on PATH was found (checked: ${candidates.join(", ")}).`,
+          );
+          console.log(
+            `      Create ${primaryDefault} and add it to PATH, or pass --bin-shim-dir <dir>.`,
+          );
+        }
+      }
+      return { attempted: false, binDir: null, installed: [], skipped: [] };
+    }
+  }
+
+  const installed = [];
+  const skipped = [];
+  const targetPluginCompare = await canonicalizeEntryComparePath(resolvedPluginDir);
+  for (const spec of BIN_SHIM_SPECS) {
+    const targetScriptPath = path.join(resolvedPluginDir, spec.relTarget);
+    const targetStat = await statSafe(targetScriptPath);
+    if (!targetStat?.isFile()) {
+      throw new Error(`Cannot create bin shim '${spec.name}': missing ${targetScriptPath}`);
+    }
+    const existing = await inspectBinShim(binDir, spec);
+    if (existing.status !== "absent" && !existing.owned) {
+      skipped.push(existing);
+      if (!quiet) {
+        console.warn(
+          `Warning: skipped bin shim ${existing.shimPath}: existing file or symlink is not managed by ${PLUGIN_NAME}.`,
+        );
+      }
+      continue;
+    }
+
+    if (process.platform === "win32") {
+      await writeFileAtomicallyAsync(existing.shimPath, renderWindowsCmdShim(targetScriptPath));
+      installed.push({ name: existing.fileName, path: existing.shimPath, mode: "cmd" });
+    } else {
+      if ((targetStat.mode & 0o111) === 0) {
+        await fs.chmod(targetScriptPath, 0o755);
+      }
+      const alreadyMatchingSymlink =
+        existing.kind === "symlink" &&
+        existing.status === "ok" &&
+        existing.pluginDir &&
+        (await canonicalizeEntryComparePath(existing.pluginDir)) === targetPluginCompare;
+      if (alreadyMatchingSymlink) {
+        installed.push({ name: existing.fileName, path: existing.shimPath, mode: "symlink" });
+        continue;
+      }
+      let shimMode = "symlink";
+      try {
+        await createPosixSymlinkAtomically(targetScriptPath, existing.shimPath);
+      } catch (err) {
+        const code = err?.code;
+        if (code === "EPERM" || code === "ENOTSUP" || code === "EXDEV") {
+          await writeFileAtomicallyAsync(
+            existing.shimPath,
+            renderPosixShimWrapper(targetScriptPath),
+            0o755,
+          );
+          shimMode = "wrapper";
+        } else {
+          throw err;
+        }
+      }
+      installed.push({ name: existing.fileName, path: existing.shimPath, mode: shimMode });
+    }
+  }
+
+  if (!quiet) {
+    if (installed.length > 0) {
+      console.log(
+        `Installed bin shim(s) in ${binDir}: ${installed.map((i) => i.name).join(", ")}`,
+      );
+    }
+    if (opts.binShimDir && !onPath) {
+      console.log(
+        `Note: ${binDir} is not currently on PATH; add it to PATH or invoke ${path.join(binDir, getBinShimFileName("cline-fast"))} directly.`,
+      );
+    }
+  }
+  return { attempted: true, binDir, onPath, installed, skipped };
+}
+
+async function collectBinShimStatuses(targetDir, binShimDir = "", env = process.env) {
+  const dirs = binShimDir ? [binShimDir] : getDefaultBinShimDirs(env);
+  const targetCompare = await canonicalizeEntryComparePath(targetDir);
+  const dirReports = [];
+
+  for (const dir of dirs) {
+    const dirExists = await isDirSafe(dir);
+    if (!dirExists && !binShimDir) continue;
+    const entries = [];
+    if (dirExists) {
+      for (const spec of BIN_SHIM_SPECS) {
+        const info = await inspectBinShim(dir, spec);
+        const pluginCompare = info.pluginDir
+          ? await canonicalizeEntryComparePath(info.pluginDir)
+          : null;
+        entries.push({ ...info, pluginCompare });
+      }
+    }
+    const owned = entries.filter((e) => e.owned);
+    const foreign = entries.filter((e) => e.status === "foreign");
+    if (owned.length === 0 && !binShimDir) {
+      continue;
+    }
+    const broken = owned.filter((e) => e.status === "broken");
+    const okEntries = owned.filter((e) => e.status === "ok");
+    const otherTargets = [
+      ...new Set(
+        okEntries
+          .filter((e) => e.pluginCompare && e.pluginCompare !== targetCompare)
+          .map((e) => e.pluginDir),
+      ),
+    ];
+    let status = "none";
+    if (broken.length > 0) {
+      status = "broken";
+    } else if (okEntries.length > 0) {
+      status = "ok";
+    }
+    dirReports.push({
+      binDir: dir,
+      dirExists,
+      status,
+      owned,
+      okEntries,
+      broken,
+      foreign,
+      otherTargets,
+    });
+  }
+  return dirReports;
+}
+
+async function findMatchingBinShims(targetPluginDir, binShimDir = "", env = process.env) {
+  const dirs = binShimDir ? [binShimDir] : getDefaultBinShimDirs(env);
+  const targetCompare = await canonicalizeEntryComparePath(targetPluginDir);
+  const matches = [];
+  for (const dir of dirs) {
+    if (!(await isDirSafe(dir))) continue;
+    for (const spec of BIN_SHIM_SPECS) {
+      const info = await inspectBinShim(dir, spec);
+      if (!info.owned || !info.pluginDir) continue;
+      if ((await canonicalizeEntryComparePath(info.pluginDir)) === targetCompare) {
+        matches.push({ ...info, binDir: dir });
+      }
+    }
+  }
+  return matches;
+}
+
 function checkNodeVersion() {
   const major = Number.parseInt(process.versions.node.split(".")[0] || "0", 10);
   if (major < 22) {
@@ -175,6 +868,8 @@ function parseArgs(argv) {
     autoUpdate: null,
     channel: null,
     rules: false,
+    binShim: false,
+    binShimDir: "",
     json: false,
     yes: false,
     check: false,
@@ -201,7 +896,17 @@ function parseArgs(argv) {
     else if (a === "--check") opts.check = true;
     else if (a === "--force") opts.force = true;
     else if (a === "--rules") opts.rules = true;
-    else if (a === "--clear-skip") opts.clearSkip = true;
+    else if (a === "--bin-shim") opts.binShim = true;
+    else if (a === "--bin-shim-dir" || a.startsWith("--bin-shim-dir=")) {
+      const val = a.startsWith("--bin-shim-dir=")
+        ? a.slice("--bin-shim-dir=".length)
+        : nextVal("--bin-shim-dir");
+      if (!val || !val.trim()) {
+        throw new Error("Missing directory path after --bin-shim-dir");
+      }
+      opts.binShimDir = path.resolve(expandHomePrefix(val));
+      opts.binShim = true;
+    } else if (a === "--clear-skip") opts.clearSkip = true;
     else if (a === "--mode" || a.startsWith("--mode=")) {
       const val = (a.startsWith("--mode=") ? a.slice(7) : nextVal("--mode")).toLowerCase();
       if (!["plugin", "mcp", "both", "all"].includes(val)) {
@@ -262,12 +967,19 @@ function parseArgs(argv) {
     }
   }
 
-  if (subcommand === "mcp") {
-    subcommand = "install";
+  if (opts.subcommand === "mcp") {
+    opts.subcommand = "install";
     opts.mode = "mcp";
     opts.modeExplicit = true;
   }
-  opts.subcommand = subcommand;
+  if (
+    (opts.binShim || opts.binShimDir) &&
+    !["install", "update", "status", "doctor", "uninstall"].includes(opts.subcommand)
+  ) {
+    throw new Error(
+      "--bin-shim / --bin-shim-dir is only supported with install, update, status, doctor, and uninstall.",
+    );
+  }
   return opts;
 }
 
@@ -299,6 +1011,8 @@ function printHelp() {
       "  --auto-update <auto|notify|off> Background updater mode",
       "  --channel <release|main>        Update channel",
       "  --rules                         Include routing rules with mcp-config",
+      "  --bin-shim                      Install 'cline-fast' and 'cline-fast-mcp' shims on PATH",
+      "  --bin-shim-dir <dir>            Directory for CLI shims (implies --bin-shim)",
       "  --json                          Output JSON where supported",
       "  -h, --help                      Show help",
       "",
@@ -570,7 +1284,7 @@ async function verifyMcpServerLive(pluginRoot, env = process.env) {
         params: {
           protocolVersion: "2024-11-05",
           capabilities: {},
-          clientInfo: { name: "cline-fast-doctor", version: "0.2.0" },
+          clientInfo: { name: "cline-fast-doctor", version: "0.3.0" },
         },
       },
       { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
@@ -632,6 +1346,21 @@ async function runInstall(opts) {
   const pluginSmoke = await verifyPluginInProcess(targetDir);
   const mcpSmoke = await verifyMcpServerLive(targetDir);
 
+  let binShimResult = null;
+  if (opts.binShim || opts.binShimDir) {
+    binShimResult = await installBinShims(targetDir, opts);
+  }
+  const binShimStatuses =
+    opts.project && !opts.binShimDir
+      ? []
+      : await collectBinShimStatuses(targetDir, opts.binShimDir || "");
+  if (
+    binShimResult?.attempted &&
+    binShimStatuses.some((b) => b.status === "broken")
+  ) {
+    throw new Error("Post-install bin shim health check failed.");
+  }
+
   let clineConfigStatus = null;
   if (cliBin) {
     const cfg = queryClineConfig(cliBin);
@@ -665,6 +1394,8 @@ async function runInstall(opts) {
           rulesPath,
           pluginSmoke,
           mcpSmoke,
+          binShimResult,
+          binShims: binShimStatuses,
           clineConfigStatus,
         },
         null,
@@ -694,6 +1425,13 @@ async function runInstall(opts) {
       "Note: Both plugin and MCP server are configured. To avoid duplicate tools in Cline, disable one if your Cline Desktop version loads both.",
     );
   }
+  for (const shimDirReport of binShimStatuses) {
+    if (shimDirReport.status === "ok") {
+      console.log(
+        `- Bin shims: OK (${shimDirReport.okEntries.map((e) => e.fileName).join(", ")} in ${shimDirReport.binDir})`,
+      );
+    }
+  }
   if (clineConfigStatus?.pluginEntry) {
     const pe = clineConfigStatus.pluginEntry;
     console.log(
@@ -707,6 +1445,9 @@ async function runUninstall(opts) {
   const removePlugin = mode === "plugin" || mode === "both" || mode === "all";
   const removeMcp = mode === "mcp" || mode === "both" || mode === "all";
   const cliBin = findClineCliBinary();
+
+  const targetDir = getGlobalPluginDir(opts.project);
+  const matchingShims = await findMatchingBinShims(targetDir, opts.binShimDir);
 
   const actions = [];
   if (removePlugin) {
@@ -722,10 +1463,27 @@ async function runUninstall(opts) {
         actions.push(`Ran '${cliBin} plugin uninstall ${PLUGIN_NAME}'`);
       }
     }
-    const targetDir = getGlobalPluginDir(opts.project);
     if (fsSync.existsSync(targetDir)) {
       await fs.rm(targetDir, { recursive: true, force: true });
       actions.push(`Removed ${targetDir}`);
+    }
+    if (matchingShims.length > 0) {
+      const removedByDir = new Map();
+      for (const shim of matchingShims) {
+        try {
+          await fs.unlink(shim.shimPath);
+          const list = removedByDir.get(shim.binDir) || [];
+          list.push(shim.fileName);
+          removedByDir.set(shim.binDir, list);
+        } catch (err) {
+          if (err?.code !== "ENOENT") {
+            throw err;
+          }
+        }
+      }
+      for (const [dir, names] of removedByDir) {
+        actions.push(`Removed bin shim(s) from ${dir}: ${names.join(", ")}`);
+      }
     }
   }
 
@@ -879,9 +1637,19 @@ async function runDoctor(opts) {
   const mcpSettings = readJsonSafe(getMcpSettingsPath());
   const hasMcpEntry = Boolean(mcpSettings?.mcpServers?.[PLUGIN_NAME]);
   const profileCfg = readJsonSafe(getClineFastConfigPath());
+  const binShims =
+    opts.project && !opts.binShimDir
+      ? []
+      : await collectBinShimStatuses(targetDir, opts.binShimDir || "");
+  const hasBrokenBinShims = binShims.some((b) => b.status === "broken");
 
   const report = {
-    ok: nodeOk && pluginCheck.ok && mcpCheck.ok && !(clinePlugin?.loadError),
+    ok:
+      nodeOk &&
+      pluginCheck.ok &&
+      mcpCheck.ok &&
+      !hasBrokenBinShims &&
+      !(clinePlugin?.loadError),
     node: { version: process.version, ok: nodeOk },
     ripgrep: { available: rgAvailable },
     clineCli: { binary: cliBin },
@@ -889,6 +1657,7 @@ async function runDoctor(opts) {
     installedAtTarget: fsSync.existsSync(path.join(targetDir, "package.json")),
     pluginCheck,
     mcpCheck,
+    binShims,
     clineDiscovery: { plugin: clinePlugin, mcp: clineMcp },
     mcpSettingsHasEntry: hasMcpEntry,
     profileConfig: profileCfg ?? { profile: "ollama-64k (default)" },
@@ -915,6 +1684,39 @@ async function runDoctor(opts) {
       console.log("- Cline plugin discovery: not registered in cline config");
     }
     console.log(`- cline_mcp_settings.json entry: ${hasMcpEntry ? "present" : "absent"}`);
+    for (const shimDirReport of binShims) {
+      if (shimDirReport.status === "none") {
+        const foreignNote =
+          shimDirReport.foreign.length > 0
+            ? ` (non-cline-fast present: ${shimDirReport.foreign.map((f) => f.fileName).join(", ")})`
+            : "";
+        console.log(`- Bin shims: none in ${shimDirReport.binDir}${foreignNote}`);
+        continue;
+      }
+      if (shimDirReport.status === "broken") {
+        const brokenNames = shimDirReport.broken.map((e) => e.fileName).join(", ");
+        const okPart =
+          shimDirReport.okEntries.length > 0
+            ? `; OK: ${shimDirReport.okEntries.map((e) => e.fileName).join(", ")}`
+            : "";
+        console.log(
+          `- Bin shims: BROKEN (${brokenNames} in ${shimDirReport.binDir}${okPart})`,
+        );
+        continue;
+      }
+      const okNames = shimDirReport.okEntries.map((e) => e.fileName).join(", ");
+      const targetSuffix =
+        shimDirReport.otherTargets.length > 0
+          ? ` -> ${shimDirReport.otherTargets.join(", ")}`
+          : "";
+      const foreignSuffix =
+        shimDirReport.foreign.length > 0
+          ? `; non-cline-fast skipped: ${shimDirReport.foreign.map((f) => f.fileName).join(", ")}`
+          : "";
+      console.log(
+        `- Bin shims: OK (${okNames} in ${shimDirReport.binDir}${targetSuffix}${foreignSuffix})`,
+      );
+    }
     console.log(`- Profile config: ${JSON.stringify(report.profileConfig)}`);
   }
 
@@ -942,6 +1744,21 @@ async function runUpdate(opts) {
     windowsHide: true,
   });
   process.exitCode = res.status ?? 1;
+  if (!opts.check && (res.status ?? 1) === 0 && !opts.skipVersion && !opts.clearSkip) {
+    if (opts.binShim || opts.binShimDir) {
+      await installBinShims(targetDir, opts);
+    } else if (!(opts.project && !opts.binShimDir) && process.platform !== "win32") {
+      const matchingShims = await findMatchingBinShims(targetDir);
+      for (const shim of matchingShims) {
+        if (shim.kind === "symlink" && shim.status === "broken" && shim.targetPath) {
+          const targetStat = await statSafe(shim.targetPath);
+          if (targetStat?.isFile() && (targetStat.mode & 0o111) === 0) {
+            await fs.chmod(shim.targetPath, 0o755);
+          }
+        }
+      }
+    }
+  }
 }
 
 async function main() {
@@ -961,7 +1778,33 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  process.stderr.write(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
-  process.exitCode = 1;
-});
+function isDirectExecution() {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  const selfPath = fileURLToPath(import.meta.url);
+  try {
+    return (
+      toComparePath(fsSync.realpathSync(entry)) ===
+      toComparePath(fsSync.realpathSync(selfPath))
+    );
+  } catch {
+    return toComparePath(path.resolve(entry)) === toComparePath(selfPath);
+  }
+}
+
+export {
+  getDefaultBinShimDirs,
+  inspectBinShim,
+  isInsideNodeModules,
+  parseShimWrapper,
+  renderPosixShimWrapper,
+  renderWindowsCmdShim,
+  writeFileAtomicallyAsync as writeFileAtomically,
+};
+
+if (isDirectExecution()) {
+  main().catch((err) => {
+    process.stderr.write(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
+    process.exitCode = 1;
+  });
+}

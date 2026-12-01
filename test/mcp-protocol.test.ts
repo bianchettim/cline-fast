@@ -187,7 +187,7 @@ describe("cline-fast MCP stdio server", () => {
     assert.ok(JSON.stringify(tools[0]!.inputSchema).includes('"minItems"'));
   });
 
-  it("supports --profile ollama-96k with minimal schema and v0.2.0 serverInfo", async () => {
+  it("supports --profile ollama-96k with minimal schema and v0.3.0 serverInfo", async () => {
     const res = await sendMessages(
       [
         {
@@ -203,7 +203,7 @@ describe("cline-fast MCP stdio server", () => {
     assert.equal(res.code, 0, res.stderr);
     const parsed = res.stdout.trim().split("\n").map((l) => JSON.parse(l));
     const init = parsed.find((m) => m.id === 1);
-    assert.equal(init.result.serverInfo.version, "0.2.0");
+    assert.equal(init.result.serverInfo.version, "0.3.0");
     const list = parsed.find((m) => m.id === 2);
     const tools = list.result.tools as Array<{ name: string; inputSchema: Record<string, unknown> }>;
     assert.equal(tools.length, 5);

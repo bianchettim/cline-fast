@@ -300,6 +300,48 @@ const VALUE_LONG_FLAGS = new Set([
   "--code",
 ]);
 
+const MISUSED_FLAG_HINTS: Partial<Record<CliCanonicalTool, Record<string, string>>> = {
+  batch_search: {
+    "--queries":
+      "Pass queries via --text/--regex/--glob/--fuzzy/--git flags or UTF-8 JSON (--from-file / --json / --stdin).",
+  },
+  read_slices: {
+    "--lineranges": "Pass ranges as positional args instead (e.g. --cli slice src/a.ts:1-60,90-120).",
+    "--line-ranges": "Pass ranges as positional args instead (e.g. --cli slice src/a.ts:1-60,90-120).",
+    "--slices": "Pass ranges as positional args instead (e.g. --cli slice src/a.ts:1-60,90-120).",
+    "--range": "Pass ranges as positional args instead (e.g. --cli slice src/a.ts:1-60,90-120).",
+    "--ranges": "Pass ranges as positional args instead (e.g. --cli slice src/a.ts:1-60,90-120).",
+    "--outlines": "Use --outline <file> (repeatable) instead of --outlines.",
+  },
+  quick_outline: {
+    "--paths": "Pass file paths as positional args instead (e.g. --cli outline src/a.ts src/b.ts).",
+    "--path": "Pass file paths as positional args instead (e.g. --cli outline src/a.ts src/b.ts).",
+    "-p": "Pass file paths as positional args instead (e.g. --cli outline src/a.ts src/b.ts).",
+    "--files": "Pass file paths as positional args instead (e.g. --cli outline src/a.ts src/b.ts).",
+  },
+  apply_edits: {
+    "--edits": "Pass edits via UTF-8 JSON using --from-file <edits.json>, --json '<json>', or --stdin.",
+    "--hunks": "Pass edits via UTF-8 JSON using --from-file <edits.json>, --json '<json>', or --stdin.",
+    "--path": "Pass edits via UTF-8 JSON using --from-file <edits.json>, --json '<json>', or --stdin.",
+    "--target": "Pass edits via UTF-8 JSON using --from-file <edits.json>, --json '<json>', or --stdin.",
+  },
+  run_checks: {
+    "--commands": "Pass commands as positional args instead (e.g. --cli check --compact \"cmd1\" \"cmd2\").",
+    "--cmd": "Pass commands as positional args instead (e.g. --cli check --compact \"cmd1\" \"cmd2\").",
+    "--cmds": "Pass commands as positional args instead (e.g. --cli check --compact \"cmd1\" \"cmd2\").",
+  },
+  run_script: {
+    "--script": "Pass JS code via --code <js>, --file <script.js>, --json, or --stdin.",
+  },
+};
+
+function getMisusedFlagHint(tool: CliCanonicalTool, flag: string): string {
+  const eqIdx = flag.startsWith("--") ? flag.indexOf("=") : -1;
+  const normalized = (eqIdx > 2 ? flag.slice(0, eqIdx) : flag).toLowerCase();
+  const hint = MISUSED_FLAG_HINTS[tool]?.[normalized];
+  return hint ? ` ${hint}` : "";
+}
+
 const VALID_FLAGS_HINT: Record<CliCanonicalTool, string> = {
   batch_search:
     "--cwd --text -t --regex -r --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --output-mode --sort-by --context -C --max-results -i --ignore-case --multiline --max-chars --json --file --from-file --stdin",
@@ -585,7 +627,7 @@ function parseToolFlags(tool: CliCanonicalTool, rawArgs: string[]): ParsedCliOpt
 
     if (arg.startsWith("-")) {
       throw new Error(
-        `Unknown option '${rawArg}' for '${tool}'. Valid flags: ${VALID_FLAGS_HINT[tool]}. Run with '--cli --help' for usage.`,
+        `Unknown option '${rawArg}' for '${tool}'.${getMisusedFlagHint(tool, rawArg)} Valid flags: ${VALID_FLAGS_HINT[tool]}. Run with '--cli --help' for usage.`,
       );
     }
     if (tool === "batch_search") {
@@ -845,7 +887,7 @@ export async function runClineFastCli(
   } else if (tool === "apply_edits") {
     if (!jsonInput) {
       stderr.write(
-        "Error: 'edit' requires JSON input via --json, --file, or stdin (e.g. {\"edits\":[...],\"bestEffort\":true}).\n",
+        "Error: 'edit' requires JSON input via --from-file <edits.json>, --json '<json>', or --stdin (e.g. {\"edits\":[...],\"bestEffort\":true}).\n",
       );
       return 1;
     }

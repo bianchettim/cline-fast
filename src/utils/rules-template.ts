@@ -67,8 +67,9 @@ export function renderRoutingRules(
       "3. **Inspect spill footers instead of re-running**: when truncated output ends with `Full output saved: <path>`, inspect that file via `read_files(start_line, end_line)` or `batch_search`.",
       "4. **Do not re-read unchanged files across turns**: reuse facts you already inspected; during long audits or refactors, write key findings and line numbers to a scratch note file so context compaction does not trigger repeated full-file reads.",
       "5. **Use the workspace snapshot**: check the `[cline-fast workspace snapshot]` below before running directory listings or `git status`.",
+      "6. **Respect read-only Plan Mode & `cwd` boundary**: use search/outline/read only in Plan Mode; `apply_edits` rejects writes outside `cwd` unless `CLINE_FAST_ALLOW_OUTSIDE_CWD=1`.",
     );
-    let nextNum = 6;
+    let nextNum = 7;
     if (hasCodeMode) {
       lines.push(
         `${nextNum}. **Hybrid Code Mode**: use direct \`cline-fast\` tools for simple 1-phase calls; use \`run_script\` whenever chaining >=2 dependent phases or filtering large results/spills in memory.`,
@@ -119,8 +120,9 @@ export function renderRoutingRules(
     "3. Do not re-read unchanged files across turns: reuse facts you already inspected, and write intermediate findings/line numbers to a scratch note file during long audits so compaction does not cause repeated reads.",
     "4. Check the `[cline-fast workspace snapshot]` before running `ls` or `git status`.",
     "5. Keep `run_checks` in `compact` mode for pass/fail loops; switch to `full` only when passing stdout is required.",
+    "6. Respect read-only Plan Mode (search/outline/read only) and the `cwd` write boundary (`apply_edits` rejects writes outside `cwd` unless `CLINE_FAST_ALLOW_OUTSIDE_CWD=1`).",
   );
-  let nextNum = 6;
+  let nextNum = 7;
   if (hasCodeMode) {
     lines.push(
       `${nextNum}. Use direct \`cline-fast\` tools for simple 1-phase calls; use \`run_script\` when chaining >=2 dependent phases, filtering large results/spills in memory, or inspecting multiple slices in 1 turn.`,
