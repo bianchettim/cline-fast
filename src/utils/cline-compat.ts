@@ -95,7 +95,7 @@ export function buildToolDefinitions(opts: {
     {
       name: "batch_search",
       timeoutMs: 65_000,
-      description: `Run up to 20 parallel queries in 1 call: text, regex, glob (*/{a,b}, no |), fuzzy paths, or read-only git (status/diff/log/show/branch/ls-files/blame). ${cwdNote} Output <= ${maxBytes}B UTF-8.`,
+      description: `PREFERRED over search_codebase and shell grep/rg/find/ls/git: run up to 20 parallel queries in 1 call (text, regex, glob, fuzzy paths, read-only git). ${cwdNote} Output <= ${maxBytes}B UTF-8.`,
       inputSchema: {
         type: "object",
         properties: {
@@ -136,7 +136,7 @@ export function buildToolDefinitions(opts: {
     {
       name: "apply_edits",
       timeoutMs: (budgetSec + 10) * 1000,
-      description: `Atomic multi-hunk/multi-file edits (1-50 files) + optional shell verify (<= ${budgetSec}s). Omit line bounds on unique targets (<=50-line drifts auto-recover); 1-based bounds or replaceAll. Nonempty hunks XOR full-file create (overwrite replaces). bestEffort=true commits valid files; diff=true shows +-2 lines. ${cwdNote}`,
+      description: `PREFERRED over repeated editor calls: atomic multi-hunk/multi-file edits (1-50 files) + optional shell verify (<= ${budgetSec}s). Omit line bounds on unique targets (<=50-line drifts auto-recover); 1-based bounds or replaceAll. Nonempty hunks XOR full-file create (overwrite replaces). bestEffort=true commits valid files; diff=true shows +-2 lines. ${cwdNote}`,
       inputSchema: {
         type: "object",
         properties: {
@@ -190,7 +190,7 @@ export function buildToolDefinitions(opts: {
     {
       name: "quick_outline",
       timeoutMs: 30_000,
-      description: `Extract symbol/section [startLine, endLine] maps across up to 40 files (TS/JS/HTML/Vue/Svelte/CSS/Py/Go/Rust/Java/MD/JSON/YAML) before targeted read_files(start_line, end_line). ${cwdNote} Default maxChars=${defaultMaxChars}.`,
+      description: `PREFERRED over shell grep "def "/"function" or full read_files on files >300 lines: extract symbol/section [startLine, endLine] maps across up to 40 files before targeted read_files(start_line, end_line). ${cwdNote} Default maxChars=${defaultMaxChars}.`,
       inputSchema: {
         type: "object",
         properties: {
@@ -252,7 +252,7 @@ export function buildToolDefinitions(opts: {
     {
       name: "run_checks",
       timeoutMs: (budgetSec + 10) * 1000,
-      description: `Run up to 12 independent build/lint/test commands concurrently (concurrency 1-8, shared ${budgetSec}s budget). outputMode 'compact' (default) collapses passes and head-tail folds failures; 'full' keeps passing stdout. ${cwdNote}`,
+      description: `PREFERRED over multiple run_commands for >=2 independent build/lint/test/diagnostic/SSH commands: run up to 12 commands concurrently (shared ${budgetSec}s budget). 'compact' (default) collapses passes and folds failures; 'full' keeps stdout. ${cwdNote}`,
       inputSchema: {
         type: "object",
         properties: {
@@ -291,7 +291,7 @@ export function buildToolDefinitions(opts: {
     {
       name: "run_script",
       timeoutMs: (Math.min(budgetSec, 120) + 10) * 1000,
-      description: `Execute 1 async JS snippet with the fast.* workspace API (grep/listFiles/readLines/readSpill/search/outline/slices/edit/check) to chain multi-step cross-tool workflows and filter intermediate data in memory. ${cwdNote} Output <= ${maxBytes}B UTF-8.`,
+      description: `PREFERRED for multi-step workflows (search -> filter -> readLines/readSpill -> edit/check) instead of 3+ serial turns: execute 1 async JS snippet with fast.* workspace API. ${cwdNote} Output <= ${maxBytes}B UTF-8.`,
       inputSchema: {
         type: "object",
         properties: {

@@ -11243,7 +11243,7 @@ function buildToolDefinitions(opts) {
     {
       name: "batch_search",
       timeoutMs: 65e3,
-      description: `Run up to 20 parallel queries in 1 call: text, regex, glob (*/{a,b}, no |), fuzzy paths, or read-only git (status/diff/log/show/branch/ls-files/blame). ${cwdNote} Output <= ${maxBytes}B UTF-8.`,
+      description: `PREFERRED over search_codebase and shell grep/rg/find/ls/git: run up to 20 parallel queries in 1 call (text, regex, glob, fuzzy paths, read-only git). ${cwdNote} Output <= ${maxBytes}B UTF-8.`,
       inputSchema: {
         type: "object",
         properties: {
@@ -11284,7 +11284,7 @@ function buildToolDefinitions(opts) {
     {
       name: "apply_edits",
       timeoutMs: (budgetSec + 10) * 1e3,
-      description: `Atomic multi-hunk/multi-file edits (1-50 files) + optional shell verify (<= ${budgetSec}s). Omit line bounds on unique targets (<=50-line drifts auto-recover); 1-based bounds or replaceAll. Nonempty hunks XOR full-file create (overwrite replaces). bestEffort=true commits valid files; diff=true shows +-2 lines. ${cwdNote}`,
+      description: `PREFERRED over repeated editor calls: atomic multi-hunk/multi-file edits (1-50 files) + optional shell verify (<= ${budgetSec}s). Omit line bounds on unique targets (<=50-line drifts auto-recover); 1-based bounds or replaceAll. Nonempty hunks XOR full-file create (overwrite replaces). bestEffort=true commits valid files; diff=true shows +-2 lines. ${cwdNote}`,
       inputSchema: {
         type: "object",
         properties: {
@@ -11338,7 +11338,7 @@ function buildToolDefinitions(opts) {
     {
       name: "quick_outline",
       timeoutMs: 3e4,
-      description: `Extract symbol/section [startLine, endLine] maps across up to 40 files (TS/JS/HTML/Vue/Svelte/CSS/Py/Go/Rust/Java/MD/JSON/YAML) before targeted read_files(start_line, end_line). ${cwdNote} Default maxChars=${defaultMaxChars}.`,
+      description: `PREFERRED over shell grep "def "/"function" or full read_files on files >300 lines: extract symbol/section [startLine, endLine] maps across up to 40 files before targeted read_files(start_line, end_line). ${cwdNote} Default maxChars=${defaultMaxChars}.`,
       inputSchema: {
         type: "object",
         properties: {
@@ -11400,7 +11400,7 @@ function buildToolDefinitions(opts) {
     {
       name: "run_checks",
       timeoutMs: (budgetSec + 10) * 1e3,
-      description: `Run up to 12 independent build/lint/test commands concurrently (concurrency 1-8, shared ${budgetSec}s budget). outputMode 'compact' (default) collapses passes and head-tail folds failures; 'full' keeps passing stdout. ${cwdNote}`,
+      description: `PREFERRED over multiple run_commands for >=2 independent build/lint/test/diagnostic/SSH commands: run up to 12 commands concurrently (shared ${budgetSec}s budget). 'compact' (default) collapses passes and folds failures; 'full' keeps stdout. ${cwdNote}`,
       inputSchema: {
         type: "object",
         properties: {
@@ -11439,7 +11439,7 @@ function buildToolDefinitions(opts) {
     {
       name: "run_script",
       timeoutMs: (Math.min(budgetSec, 120) + 10) * 1e3,
-      description: `Execute 1 async JS snippet with the fast.* workspace API (grep/listFiles/readLines/readSpill/search/outline/slices/edit/check) to chain multi-step cross-tool workflows and filter intermediate data in memory. ${cwdNote} Output <= ${maxBytes}B UTF-8.`,
+      description: `PREFERRED for multi-step workflows (search -> filter -> readLines/readSpill -> edit/check) instead of 3+ serial turns: execute 1 async JS snippet with fast.* workspace API. ${cwdNote} Output <= ${maxBytes}B UTF-8.`,
       inputSchema: {
         type: "object",
         properties: {
@@ -11615,31 +11615,36 @@ function renderRoutingRules(config, enabledTools) {
         `4. **${ctxLabel} / single-slot GPU hygiene**: avoid \`spawn_agent\` for routine tasks; keep intermediate data out of context to delay compaction.`
       );
     }
-    lines2.push("", "## Code Mode API (`run_script`)", CODE_MODE_API_DTS);
+    lines2.push(
+      "",
+      "## Code Mode API (`run_script`)",
+      'Example: `const h = await fast.grep("foo", { glob: "!*.test.ts" }); return Promise.all(h.slice(0, 5).map(x => fast.readLines(x.file, Math.max(1, x.line - 3), x.line + 8)));`',
+      CODE_MODE_API_DTS
+    );
     return lines2.join("\n");
   }
   if (config.compactRules) {
     const lines2 = [
       "# cline-fast Routing Rules",
       "",
-      "Prefer batching with `cline-fast` tools to minimize LLM round-trips and protect context budget:",
+      "Always prefer `cline-fast` tools over built-in `search_codebase`, `editor`, or repeated `run_commands` to minimize round-trips and protect context budget:",
       "",
       "| Task | Tool | Notes |",
       "| :--- | :--- | :--- |",
-      "| >=2 searches, globs, fuzzy paths, or read-only `git` (`status`/`diff`/`log`/`show`) | `batch_search` | Up to 20 queries in 1 call; never shell out `rg`/`grep`/`find`/`ls`/`git status` |",
-      "| Inspect unknown large files (>300 lines) | `quick_outline` (or `read_slices`) | Map symbol line ranges first, then call `read_files(start_line, end_line)` |",
-      "| Edit >=2 hunks/files or edit + verify | `apply_edits` | Omit bounds on unique targets (`<=50`-line drifts auto-recover); `diff: true` (`+-2` lines), `bestEffort: true` (>=3 files) |",
-      '| Run >=2 independent build/lint/test commands | `run_checks` | Concurrent execution; `outputMode: "compact"` (default) keeps failure diagnostics |'
+      "| Searches, globs, fuzzy paths, or read-only `git` (`status`/`diff`/`log`/`show`) | `batch_search` | Prefer over `search_codebase`; NEVER shell out `rg`/`grep`/`find`/`ls`/`git status` (up to 20 queries/call) |",
+      '| Inspect unknown large files (>300 lines) | `quick_outline` (or `read_slices`) | NEVER shell out `grep "def "`/`"function"`; map ranges first, then `read_files(start_line, end_line)` |',
+      "| Edit >=2 hunks/files or edit + verify | `apply_edits` | Prefer over repeated `editor` calls; omit bounds on unique targets (`<=50`-line drifts auto-recover); `diff: true`, `bestEffort: true` |",
+      "| Run >=2 independent build/lint/test/diagnostic/SSH commands | `run_checks` | Prefer over multiple `run_commands`; concurrent execution + `compact` failure folding |"
     ];
     if (hasCodeMode) {
       lines2.push(
-        "| Chain >=2 dependent phases or filter big/spill outputs | `run_script` | Async JS with `fast.*` API (`grep`/`listFiles`/`readLines`/`readSpill`/`edit`/`check`) in 1 turn |"
+        "| Multi-step search -> read/filter -> edit/check, or >2 slices/spills | `run_script` | PREFER 1 async JS snippet via `fast.*` over 3+ serial turns; intermediate data stays out of context |"
       );
     }
     lines2.push(
       "",
       "## Context & Latency Hygiene",
-      "1. **One batched call per phase**: combine related searches into 1 `batch_search`, related edits into 1 `apply_edits`, and independent checks into 1 `run_checks`.",
+      "1. **One batched call per phase**: combine related searches into 1 `batch_search`, related edits into 1 `apply_edits`, and independent checks (including diagnostics/SSH) into 1 `run_checks`.",
       "2. **Outline before reading large files**: call `quick_outline` on files >300 lines, then read only targeted slices (`<=150` lines per call) with `read_files(start_line, end_line)`.",
       "3. **Inspect spill footers instead of re-running**: when truncated output ends with `Full output saved: <path>`, inspect that file via `read_files(start_line, end_line)` or `batch_search`.",
       "4. **Do not re-read unchanged files across turns**: reuse facts you already inspected; during long audits or refactors, write key findings and line numbers to a scratch note file so context compaction does not trigger repeated full-file reads.",
@@ -11648,7 +11653,7 @@ function renderRoutingRules(config, enabledTools) {
     let nextNum2 = 6;
     if (hasCodeMode) {
       lines2.push(
-        `${nextNum2}. **Hybrid Code Mode**: use direct tools for simple single-phase calls; use \`run_script\` when chaining >=2 dependent phases, filtering large results/spills in memory, or inspecting multiple slices in 1 turn.`
+        `${nextNum2}. **Hybrid Code Mode**: use direct \`cline-fast\` tools for simple 1-phase calls; use \`run_script\` whenever chaining >=2 dependent phases or filtering large results/spills in memory.`
       );
       nextNum2++;
     }
@@ -11659,7 +11664,12 @@ function renderRoutingRules(config, enabledTools) {
       );
     }
     if (hasCodeMode) {
-      lines2.push("", "## Code Mode API (`run_script`)", CODE_MODE_API_DTS);
+      lines2.push(
+        "",
+        "## Code Mode API (`run_script`)",
+        'Example: `const h = await fast.grep("foo", { glob: "!*.test.ts" }); return Promise.all(h.slice(0, 5).map(x => fast.readLines(x.file, Math.max(1, x.line - 3), x.line + 8)));`',
+        CODE_MODE_API_DTS
+      );
     }
     return lines2.join("\n");
   }
@@ -11667,18 +11677,19 @@ function renderRoutingRules(config, enabledTools) {
     "# cline-fast Tool Routing & Latency Rules",
     "",
     `Active profile: \`${config.profile}\` (inline tool output cap: ${config.maxBytes} UTF-8 bytes).`,
+    "Always prefer `cline-fast` tools over built-in `search_codebase`, `editor`, or repeated `run_commands`:",
     "",
     "| Task | Preferred Tool | Why |",
     "| :--- | :--- | :--- |",
-    "| Run >=2 text/regex/glob/fuzzy/read-only `git` queries | `batch_search` | Up to 20 concurrent queries in 1 call instead of serial `run_commands` / `search_codebase` turns |",
-    "| Map unknown files (>300 lines) before reading | `quick_outline` (or `read_slices`) | Returns exact symbol/section line ranges across up to 40 files without full-file context bloat |",
+    "| Run text/regex/glob/fuzzy/read-only `git` queries | `batch_search` | Prefer over `search_codebase` & shell `grep`/`rg`/`find`/`ls`: up to 20 concurrent queries in 1 call |",
+    '| Map unknown files (>300 lines) before reading | `quick_outline` (or `read_slices`) | Never shell out `grep "def "`; returns symbol/section line ranges across up to 40 files |',
     "| Read small files (<300 lines) or known line ranges | Built-in `read_files(start_line, end_line)` | Exact targeted reads with no wasted tokens |",
-    "| Edit >=2 hunks, create/update >=2 files, or edit + verify | `apply_edits` | Atomic multi-file writes (`bestEffort: true` for >=3 files) + optional inline `verify` |",
-    '| Run >=2 independent build, lint, test, or diagnostic commands | `run_checks` | Bounded concurrent execution with head-tail folded failure diagnostics (`outputMode: "compact"`) |'
+    "| Edit >=2 hunks, create/update >=2 files, or edit + verify | `apply_edits` | Prefer over repeated `editor` calls: atomic multi-file writes (`bestEffort: true` for >=3 files) + inline `verify` |",
+    "| Run >=2 independent build, lint, test, diagnostic, or SSH commands | `run_checks` | Prefer over multiple `run_commands`: bounded concurrent execution + head-tail folded failures (`compact`) |"
   ];
   if (hasCodeMode) {
     lines.push(
-      "| Chain multi-step search/filter/read/edit loops | `run_script` | Executes 1 async JS snippet via `fast.*`, keeping intermediate matches and spills out of prompt context |"
+      "| Chain multi-step search/filter/read/edit loops | `run_script` | PREFER 1 async JS snippet via `fast.*` over 3+ serial turns, keeping intermediate matches and spills out of context |"
     );
   }
   lines.push(
@@ -11693,7 +11704,7 @@ function renderRoutingRules(config, enabledTools) {
   let nextNum = 6;
   if (hasCodeMode) {
     lines.push(
-      `${nextNum}. Use direct tools for simple single-phase calls; use \`run_script\` when chaining >=2 dependent phases, filtering large results/spills in memory, or inspecting multiple slices in 1 turn.`
+      `${nextNum}. Use direct \`cline-fast\` tools for simple 1-phase calls; use \`run_script\` when chaining >=2 dependent phases, filtering large results/spills in memory, or inspecting multiple slices in 1 turn.`
     );
     nextNum++;
   }
@@ -11703,7 +11714,12 @@ function renderRoutingRules(config, enabledTools) {
     );
   }
   if (hasCodeMode) {
-    lines.push("", "## Code Mode API (`run_script`)", CODE_MODE_API_DTS);
+    lines.push(
+      "",
+      "## Code Mode API (`run_script`)",
+      'Example: `const h = await fast.grep("foo", { glob: "!*.test.ts" }); return Promise.all(h.slice(0, 5).map(x => fast.readLines(x.file, Math.max(1, x.line - 3), x.line + 8)));`',
+      CODE_MODE_API_DTS
+    );
   }
   return lines.join("\n");
 }
