@@ -1,5 +1,7 @@
 # cline-fast
 
+> 🌐 **Language:** **English** | [Italiano](README.it.md)
+
 **Latency, Context-Budget & Tool-Call Accelerator for Cline Desktop and Cline CLI**
 
 `cline-fast` is a zero-runtime-dependency port of [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast) tailored for **Cline Desktop**, **Cline CLI**, and local/remote LLM setups (including **64K / 96K Ollama** servers with `OLLAMA_NUM_PARALLEL=1`).
