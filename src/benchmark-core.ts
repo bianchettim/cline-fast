@@ -209,7 +209,7 @@ function extractReadFilePaths(input: Record<string, unknown> | null): string[] {
   return [...seen];
 }
 
-function countLogicalActions(toolName: string, input: Record<string, unknown> | null): number {
+export function countLogicalActions(toolName: string, input: Record<string, unknown> | null): number {
   if (toolName === "batch_search") {
     const q = input?.queries;
     return Array.isArray(q) && q.length > 0 ? q.length : 1;
@@ -227,6 +227,7 @@ function countLogicalActions(toolName: string, input: Record<string, unknown> | 
   if (toolName === "read_slices") {
     let total = 0;
     if (Array.isArray(input?.outlines)) total += input.outlines.length;
+    if (Array.isArray(input?.symbols)) total += input.symbols.length;
     if (Array.isArray(input?.slices)) total += input.slices.length;
     if (Array.isArray(input?.lineRanges)) total += input.lineRanges.length;
     return Math.max(1, total);
@@ -336,7 +337,21 @@ export async function discoverClineSessions(
   const root = sessionsRoot
     ? path.resolve(sessionsRoot)
     : path.join(getClineDataDir(env), "sessions");
-  const entries = await fs.readdir(root, { withFileTypes: true }).catch(() => []);
+  let entries;
+  try {
+    entries = await fs.readdir(root, { withFileTypes: true });
+  } catch (err) {
+    const code =
+      err && typeof err === "object" && "code" in err && typeof err.code === "string"
+        ? err.code
+        : "";
+    if (code === "EACCES" || code === "EPERM") {
+      throw new Error(
+        `permission denied (${code}) accessing sessions directory: ${root} — check agent/OS sandbox read access to the Cline sessions directory or run outside sandbox`,
+      );
+    }
+    return [];
+  }
   const dirs = entries
     .filter((e) => e.isDirectory() && e.name.startsWith("session_"))
     .map((e) => path.join(root, e.name));

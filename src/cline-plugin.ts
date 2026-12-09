@@ -1,5 +1,3 @@
-import fsSync from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { runApplyEdits, type ApplyEditsInput } from "./tools/apply-edits.js";
@@ -13,7 +11,10 @@ import {
 } from "./tools/read-slices.js";
 import { runChecks, type RunChecksInput } from "./tools/run-checks.js";
 import { buildToolDefinitions } from "./utils/cline-compat.js";
-import { inferCwdFromExplicitAbsoluteTargets } from "./utils/cwd-infer.js";
+import {
+  detectNonWorkspaceCwd,
+  inferCwdFromAllAbsoluteToolArgs,
+} from "./utils/mcp-cwd.js";
 import {
   loadUserLocalRules,
   resolveClineFastConfig,
@@ -100,23 +101,6 @@ function getDefaultPluginDir(): string {
   }
 }
 
-function canonicalizeDir(dirPath: string): string {
-  const resolved = path.resolve(dirPath);
-  try {
-    return typeof fsSync.realpathSync.native === "function"
-      ? fsSync.realpathSync.native(resolved)
-      : fsSync.realpathSync(resolved);
-  } catch {
-    return resolved;
-  }
-}
-
-function isSameDir(a: string, b: string): boolean {
-  const caseInsensitive =
-    process.platform === "win32" || process.platform === "darwin";
-  return caseInsensitive ? a.toLowerCase() === b.toLowerCase() : a === b;
-}
-
 function resolvePluginCwd(
   toolName: ClineFastToolName,
   args: Record<string, unknown>,
@@ -138,13 +122,8 @@ function resolvePluginCwd(
     if (workspaceRoot) {
       return { ok: true, cwd: workspaceRoot };
     }
-    const cwd = canonicalizeDir(process.cwd());
-    const home = env.HOME?.trim() || env.USERPROFILE?.trim() || os.homedir();
-    if (
-      path.parse(cwd).root === cwd ||
-      (home && isSameDir(cwd, canonicalizeDir(home)))
-    ) {
-      const inferred = inferCwdFromExplicitAbsoluteTargets(toolName, args);
+    if (detectNonWorkspaceCwd(env, process.cwd()) !== null) {
+      const inferred = inferCwdFromAllAbsoluteToolArgs(toolName, args, process.platform, env);
       if (inferred) {
         return { ok: true, cwd: inferred };
       }
@@ -352,7 +331,7 @@ export function createClineFastPlugin(
           return {
             reply: [
               `cline-fast v${state.version} (plugin mode)`,
-              `profile: ${state.config.profile} (source: ${state.config.configSource})`,
+              `profile: ${state.config.profile} (toolProfile: ${state.config.toolProfile}, source: ${state.config.configSource})`,
               `limits: maxBytes=${state.config.maxBytes}, snapshotMaxBytes=${state.config.maxSnapshotBytes}, schemaCompat=${state.config.schemaCompat}, pluginBudgetSec=${state.config.pluginBudgetSec}s, codeMode=${state.config.codeMode ? "on" : "off"}`,
               `tools (${state.enabledTools.length}): ${state.enabledTools.join(", ")}`,
               `workspace: ${state.workspaceRoot ?? "(none)"} (snapshot=${state.snapshotGenerated ? "injected" : "skipped"})`,

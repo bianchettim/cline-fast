@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { McpStdioServer } from "./protocol/mcp.js";
@@ -14,20 +13,25 @@ import {
 } from "./tools/read-slices.js";
 import { runChecks, type RunChecksInput } from "./tools/run-checks.js";
 import { buildToolDefinitions } from "./utils/cline-compat.js";
-import { inferCwdFromExplicitAbsoluteTargets } from "./utils/cwd-infer.js";
+import {
+  detectNonWorkspaceCwd,
+  inferCwdFromAllAbsoluteToolArgs,
+} from "./utils/mcp-cwd.js";
 import {
   ALL_TOOLS,
   normalizeProvidedTools,
-  parseProfileName,
+  parseContextProfile,
   parseSchemaCompatMode,
   parseToolFilter,
+  parseToolProfile,
   resolveClineFastConfigSync,
   type ClineFastProfileName,
   type ClineFastToolName,
   type SchemaCompatMode,
+  type ToolProfileName,
 } from "./utils/profile.js";
 
-const SERVER_VERSION = "0.3.0";
+const SERVER_VERSION = "0.3.5";
 const DEFAULT_PLUGIN_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "..",
@@ -39,6 +43,8 @@ export type ClineFastMcpToolName = ClineFastToolName;
 export interface ClineFastServerOptions {
   env?: NodeJS.ProcessEnv;
   profile?: ClineFastProfileName;
+  contextProfile?: ClineFastProfileName;
+  toolProfile?: ToolProfileName;
   schemaCompat?: SchemaCompatMode;
   maxBytes?: number;
   processCwd?: () => string;
@@ -53,6 +59,8 @@ type ParsedServerCliArgs =
       ok: true;
       help: false;
       profile?: ClineFastProfileName;
+      contextProfile?: ClineFastProfileName;
+      toolProfile?: ToolProfileName;
       schemaCompat?: SchemaCompatMode;
       maxBytes?: number;
       codeMode?: boolean;
@@ -65,6 +73,9 @@ export function parseMcpServerCliArgs(
   env: NodeJS.ProcessEnv = process.env,
 ): ParsedServerCliArgs {
   let profile: ClineFastProfileName | undefined;
+  let contextProfile: ClineFastProfileName | undefined;
+  let toolProfile: ToolProfileName | undefined;
+  let explicitCliTools = false;
   let schemaCompat: SchemaCompatMode | undefined;
   let maxBytes: number | undefined;
   let codeMode: boolean | undefined;
@@ -75,19 +86,40 @@ export function parseMcpServerCliArgs(
     if (arg === "-h" || arg === "--help") {
       return { ok: true, help: true };
     }
+    if (arg === "--context-profile" || arg.startsWith("--context-profile=")) {
+      const rawValue = arg.startsWith("--context-profile=")
+        ? arg.slice("--context-profile=".length)
+        : argv[++i];
+      const parsed = parseContextProfile(rawValue);
+      if (!parsed) {
+        return {
+          ok: false,
+          error: `Invalid --context-profile value ${JSON.stringify(rawValue)} (expected: ollama-64k | ollama-96k | standard).`,
+        };
+      }
+      contextProfile = parsed;
+      profile = parsed;
+      continue;
+    }
     if (arg === "--profile" || arg.startsWith("--profile=")) {
       const rawValue = arg.startsWith("--profile=")
         ? arg.slice("--profile=".length)
         : argv[++i];
-      const parsed = parseProfileName(rawValue);
-      if (!parsed) {
-        return {
-          ok: false,
-          error: `Invalid --profile value ${JSON.stringify(rawValue)} (expected: ollama-64k | ollama-96k | standard).`,
-        };
+      const parsedTool = parseToolProfile(rawValue);
+      if (parsedTool) {
+        toolProfile = parsedTool;
+        continue;
       }
-      profile = parsed;
-      continue;
+      const parsedContext = parseContextProfile(rawValue);
+      if (parsedContext) {
+        contextProfile = parsedContext;
+        profile = parsedContext;
+        continue;
+      }
+      return {
+        ok: false,
+        error: `Invalid --profile value ${JSON.stringify(rawValue)} (expected: full | readonly | minimal, or context profile ollama-64k | ollama-96k | standard).`,
+      };
     }
     if (arg === "--max-bytes" || arg.startsWith("--max-bytes=")) {
       const rawValue = arg.startsWith("--max-bytes=")
@@ -120,6 +152,7 @@ export function parseMcpServerCliArgs(
       }
       try {
         tools = parseToolFilter(rawTools, "--tools");
+        explicitCliTools = true;
       } catch (err) {
         return {
           ok: false,
@@ -156,6 +189,13 @@ export function parseMcpServerCliArgs(
     };
   }
 
+  if (toolProfile !== undefined && explicitCliTools) {
+    return {
+      ok: false,
+      error: "Cannot combine --profile and --tools; specify one or the other.",
+    };
+  }
+
   if (tools === undefined) {
     const envTools = env.CLINE_FAST_TOOLS?.trim();
     if (envTools) {
@@ -170,7 +210,17 @@ export function parseMcpServerCliArgs(
     }
   }
 
-  return { ok: true, help: false, profile, schemaCompat, maxBytes, codeMode, tools };
+  return {
+    ok: true,
+    help: false,
+    profile,
+    contextProfile,
+    toolProfile,
+    schemaCompat,
+    maxBytes,
+    codeMode,
+    tools,
+  };
 }
 
 export function printMcpServerHelp(): void {
@@ -179,11 +229,12 @@ export function printMcpServerHelp(): void {
       "cline-fast MCP stdio server",
       "",
       "Usage:",
-      "  cline-fast-mcp [--profile <ollama-64k|ollama-96k|standard>] [--tools <list>] [--schema-compat <standard|minimal>] [--max-bytes <N>] [--code-mode]",
+      "  cline-fast-mcp [--context-profile <ollama-64k|ollama-96k|standard>] [--profile <full|readonly|minimal>] [--tools <list>] [--schema-compat <standard|minimal>] [--max-bytes <N>] [--code-mode]",
       "  cline-fast-mcp --cli <search|outline|slice|edit|check|script> [args...]",
       "",
       "Options:",
-      "  --profile <name>               Preset profile (ollama-64k | ollama-96k | standard; env: CLINE_FAST_PROFILE)",
+      "  --context-profile <name>       Context/budget preset (ollama-64k | ollama-96k | standard; env: CLINE_FAST_CONTEXT_PROFILE)",
+      "  --profile <preset>             Tool preset (full | readonly | minimal; env: CLINE_FAST_PROFILE; also accepts legacy context profiles)",
       `  --tools <list>                 Comma-separated subset (${ALL_TOOLS.join(", ")}; env: CLINE_FAST_TOOLS)`,
       "  --schema-compat <mode>         Schema subset (standard | minimal; env: CLINE_FAST_SCHEMA_COMPAT)",
       "  --max-bytes <N>                Inline UTF-8 output ceiling (1000..32000; env: CLINE_FAST_MAX_BYTES)",
@@ -224,51 +275,6 @@ function isInstalledPluginPath(dirPath: string): boolean {
   );
 }
 
-function isSameDir(a: string, b: string): boolean {
-  const caseInsensitive =
-    process.platform === "win32" || process.platform === "darwin";
-  return caseInsensitive ? a.toLowerCase() === b.toLowerCase() : a === b;
-}
-
-function detectNonWorkspaceCwd(
-  env: NodeJS.ProcessEnv,
-  currentCwd: string,
-): { dir: string; place: string } | null {
-  const canonCwd = canonicalizeDir(currentCwd);
-  if (path.parse(canonCwd).root === canonCwd) {
-    return { dir: canonCwd, place: "the filesystem root" };
-  }
-  const isFullAbsPath = (p: string): boolean =>
-    process.platform === "win32"
-      ? /^(?:[A-Za-z]:[\\/]|\\\\[^\\])/.test(p)
-      : path.isAbsolute(p);
-  const driveHome =
-    process.platform === "win32" &&
-    typeof env.HOMEDRIVE === "string" &&
-    typeof env.HOMEPATH === "string" &&
-    env.HOMEDRIVE.trim() &&
-    env.HOMEPATH.trim()
-      ? `${env.HOMEDRIVE.trim()}${env.HOMEPATH.trim()}`
-      : "";
-  const homes = [env.HOME, env.USERPROFILE, driveHome]
-    .map((h) => (typeof h === "string" ? h.trim() : ""))
-    .filter((h) => h && isFullAbsPath(h));
-  if (homes.length === 0 && env === process.env) {
-    try {
-      const osHome = os.homedir();
-      if (isFullAbsPath(osHome)) homes.push(osHome);
-    } catch {
-      // Ignore
-    }
-  }
-  for (const home of homes) {
-    if (home && isSameDir(canonCwd, canonicalizeDir(home))) {
-      return { dir: canonCwd, place: "the home directory" };
-    }
-  }
-  return null;
-}
-
 function detectPluginInstallCwd(
   env: NodeJS.ProcessEnv,
   currentCwd: string,
@@ -304,7 +310,10 @@ export function createClineFastServer(
 
   const effectiveEnv: NodeJS.ProcessEnv = {
     ...env,
-    ...(options.profile ? { CLINE_FAST_PROFILE: options.profile } : {}),
+    ...(options.contextProfile ?? options.profile
+      ? { CLINE_FAST_CONTEXT_PROFILE: options.contextProfile ?? options.profile }
+      : {}),
+    ...(options.toolProfile ? { CLINE_FAST_TOOL_PROFILE: options.toolProfile } : {}),
     ...(options.schemaCompat ? { CLINE_FAST_SCHEMA_COMPAT: options.schemaCompat } : {}),
     ...(options.maxBytes !== undefined ? { CLINE_FAST_MAX_BYTES: String(options.maxBytes) } : {}),
     ...(options.codeMode !== undefined
@@ -345,7 +354,7 @@ export function createClineFastServer(
         scriptPluginRoot,
       );
       if (pluginFallbackDir) {
-        const inferred = inferCwdFromExplicitAbsoluteTargets(toolName, args);
+        const inferred = inferCwdFromAllAbsoluteToolArgs(toolName, args, process.platform, env);
         if (inferred) {
           return {
             ok: true,
@@ -359,7 +368,7 @@ export function createClineFastServer(
       }
       const nonWorkspace = detectNonWorkspaceCwd(env, getProcessCwd());
       if (nonWorkspace) {
-        const inferred = inferCwdFromExplicitAbsoluteTargets(toolName, args);
+        const inferred = inferCwdFromAllAbsoluteToolArgs(toolName, args, process.platform, env);
         if (inferred) {
           return {
             ok: true,

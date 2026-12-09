@@ -4,10 +4,10 @@ Always prefer `cline-fast` tools over built-in `search_codebase`, `editor`, or r
 
 | Task | Tool | Notes |
 | :--- | :--- | :--- |
-| Searches, globs, fuzzy paths, or read-only `git` (`status`/`diff`/`log`/`show`) | `batch_search` | Prefer over `search_codebase`; NEVER shell out `rg`/`grep`/`find`/`ls`/`git status` (up to 20 queries/call) |
-| Inspect unknown large files (>300 lines) | `quick_outline` (or `read_slices`) | NEVER shell out `grep "def "`/`"function"`; map ranges first, then `read_files(start_line, end_line)` |
+| Searches, globs, fuzzy paths, or read-only `git` (`status`/`diff`/`log`/`show`) | `batch_search` | Prefer over `search_codebase`; NEVER shell out `rg`/`grep`/`find`/`ls`/`git status` (text/regex/`symbol`/`related`, `enclosing: true`, <=20 queries) |
+| Inspect unknown large files (>300 lines) | `quick_outline` (or `read_slices`) | NEVER shell out `grep "def "`/`"function"`; `mode: "skeleton"` or `read_slices.symbols` (`path::sym`), then `read_files(start_line, end_line)` |
 | Edit >=2 hunks/files or edit + verify | `apply_edits` | Prefer over repeated `editor` calls; omit bounds on unique targets (`<=50`-line drifts auto-recover); `diff: true`, `bestEffort: true` |
-| Run >=2 independent build/lint/test/diagnostic/SSH commands | `run_checks` | Prefer over multiple `run_commands`; concurrent execution + `compact` failure folding |
+| Run >=2 independent build/lint/test/diagnostic/SSH commands | `run_checks` | Prefer over multiple `run_commands` (1 short cmd -> `run_commands`); `compact` failure folding + `CI=1` default + `failFast` |
 
 ## Context & Latency Hygiene
 1. **One batched call per phase**: combine related searches into 1 `batch_search`, related edits into 1 `apply_edits`, and independent checks (including diagnostics/SSH) into 1 `run_checks`.

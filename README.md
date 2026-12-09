@@ -41,13 +41,13 @@ irm https://raw.githubusercontent.com/bianchettim/cline-fast/main/install.ps1 | 
 ```bash
 git clone https://github.com/bianchettim/cline-fast.git
 cd cline-fast
-node scripts/install.mjs install --mode plugin --profile ollama-64k
+node scripts/install.mjs install --mode plugin --context-profile ollama-64k
 ```
 
 ### Standalone MCP Fallback (Cline Desktop / VS Code Cline)
 
 ```bash
-node scripts/install.mjs install --mode mcp --profile ollama-64k
+node scripts/install.mjs install --mode mcp --context-profile ollama-64k
 ```
 
 Or add to `~/.cline/data/settings/cline_mcp_settings.json`:
@@ -59,7 +59,7 @@ Or add to `~/.cline/data/settings/cline_mcp_settings.json`:
       "transport": {
         "type": "stdio",
         "command": "node",
-        "args": ["/path/to/cline-fast/dist/mcp-server.mjs", "--profile", "ollama-64k"]
+        "args": ["/path/to/cline-fast/dist/mcp-server.mjs", "--context-profile", "ollama-64k"]
       }
     }
   }
@@ -68,11 +68,11 @@ Or add to `~/.cline/data/settings/cline_mcp_settings.json`:
 
 ---
 
-## Profiles (`ollama-64k` vs `ollama-96k` vs `standard`)
+## Context & Tool Profiles (`--context-profile` and `--profile`)
 
-`cline-fast` ships with three built-in presets, configurable globally at `~/.cline/data/settings/cline-fast.json` or per-project at `<workspace>/.cline/cline-fast.json`:
+`cline-fast` separates context-budget presets from tool-subset presets, configurable globally at `~/.cline/data/settings/cline-fast.json` or per-project at `<workspace>/.cline/cline-fast.json`:
 
-| Setting | `ollama-64k` *(default)* | `ollama-96k` | `standard` |
+| Context Profile (`--context-profile`) | `ollama-64k` *(default)* | `ollama-96k` | `standard` |
 | :--- | :--- | :--- | :--- |
 | **Inline Output Cap (`maxBytes`)** | `8,000` UTF-8 bytes | `12,000` UTF-8 bytes | `16,000` UTF-8 bytes |
 | **Snapshot Cap (`maxSnapshotBytes`)** | `1,200` bytes | `1,400` bytes | `1,600` bytes |
@@ -80,25 +80,31 @@ Or add to `~/.cline/data/settings/cline_mcp_settings.json`:
 | **Routing Rules (`compactRules`)** | Ultra-compact | Ultra-compact | Detailed |
 | **Single-Slot GPU Guidance** | Warns against `spawn_agent` for routine lookups (`OLLAMA_NUM_PARALLEL=1`) | Warns against `spawn_agent` for routine lookups | Disabled |
 
-Switch profiles anytime:
+Tool preset profiles via `--profile <full|readonly|minimal>`:
+- `full` *(default)*: all 5 core tools (`+ run_script` when `--code-mode` is enabled).
+- `readonly`: `batch_search`, `quick_outline`, `read_slices`.
+- `minimal`: `batch_search`, `apply_edits`, `run_checks`.
+
+Switch profiles, spill-cache, or repository settings anytime *(legacy `--profile ollama-64k|ollama-96k|standard` remains accepted as an alias for `--context-profile`)*:
 
 ```bash
-node scripts/install.mjs config --profile ollama-96k
-node scripts/install.mjs config --profile standard
-node scripts/install.mjs config --profile ollama-64k
+node scripts/install.mjs config --context-profile ollama-96k
+node scripts/install.mjs config --profile readonly
+node scripts/install.mjs config --spill off        # toggle overflow spill cache
+node scripts/install.mjs config --reset            # reset saved preferences
 ```
 
 ---
 
 ## The 5 Tools
 
-1. **`batch_search`** — Run up to **20 mixed queries** (`text`, `regex`, `glob`, `fuzzy`, read-only `git`) concurrently in one call (with automatic spill-on-overflow when results exceed inline `maxBytes`).
-2. **`quick_outline`** — Map `[startLine, endLine]` symbols across up to **40 files** (15 languages/formats: TS/JS, Vue/Svelte/HTML, CSS/SCSS, Python, Go, Rust, Java/Kotlin/C#/C/C++, GDScript, Shell, Markdown, JSON/YAML) before targeted `read_files(start_line, end_line)`.
-3. **`read_slices`** — Combine symbol outlines with small targeted line ranges (`lineRanges: ["src/app.ts:1-60"]`).
-4. **`apply_edits`** — Atomic multi-hunk & multi-file edits (up to **50 files**), safe `<=50`-line unique drift auto-recovery, compact `+-2`-line `diff: true` output, optional `bestEffort: true` per-file commits, and inline `verify` (with automatic spill-on-overflow).
-5. **`run_checks`** — Run up to **12 build/lint/test commands** concurrently with `compact` (default, head-tail folded failures) or `full` output and automatic spill-on-overflow (`Full output saved:` footer under `~/.cline/cache/cline-fast/spills/`, disable via `CLINE_FAST_SPILL=0`).
+1. **`batch_search`** — Run up to **20 mixed queries** (`text`, `regex`, `symbol`, `related`, `glob`, `fuzzy`, read-only `git`) concurrently in one call (`enclosing: true`, `contextLines <= 20`, automatic lockfile/minified exclusion, and automatic spill-on-overflow when results exceed inline `maxBytes`).
+2. **`quick_outline`** — Map `[startLine, endLine]` symbols or `mode: "skeleton"` signatures across up to **40 files** (TS/JS, Vue/Svelte/HTML, CSS/SCSS, Python, Go, Rust, Java/Kotlin/C#/C/C++, Ruby, PHP, Bash, SQL, Dockerfile, Terraform/HCL, GraphQL, Protobuf, Prisma, GDScript, Markdown, JSON/YAML/TOML) before targeted `read_files(start_line, end_line)`.
+3. **`read_slices`** — Combine symbol outlines with `symbols` shorthands (`"src/app.ts::fn"`) and targeted line ranges (`lineRanges: ["src/app.ts:1-60"]`).
+4. **`apply_edits`** — Atomic multi-hunk & multi-file edits (up to **50 files**), safe `<=50`-line unique drift auto-recovery, compact `+-2`-line `diff: true` output, optional `bestEffort: true` per-file commits, and inline `verify` with error-context hydration & spill-on-overflow.
+5. **`run_checks`** — Run up to **12 build/lint/test commands** concurrently (`CI=1` default, optional `failFast: true`) with `compact` (default, head-tail folded failures) or `full` output, watch-mode & exit-0 signal hints, and automatic spill-on-overflow (`Full output saved:` footer under `~/.cline/cache/cline-fast/spills/`, disable via `config --spill off` or `CLINE_FAST_SPILL=0`).
 
-For scripts and subagents, invoke any tool directly via `--cli` (supporting inline `--json`, `--file`/`--from-file <path>`, `--stdin`, `--diff` on `edit`, and `--bin-shim` to expose `cline-fast` & `cline-fast-mcp` on `PATH`):
+For scripts and subagents, invoke any tool directly via `--cli` (supporting inline `--json`, `--json-b64`, `--file`/`--from-file <path>`, `--stdin`, inline `edit --path/--old/--new`, `--skeleton`, `--symbol`, `--fail-fast`, `--diff` on `edit`, and `--bin-shim` to expose `cline-fast` & `cline-fast-mcp` on `PATH`):
 
 ```bash
 node /path/to/cline-fast/dist/mcp-server.mjs --cli --help
@@ -134,8 +140,8 @@ Inspired by [Cloudflare's Code Mode](https://blog.cloudflare.com/code-mode), you
 Measure your real Cline Desktop / CLI sessions locally under `~/.cline/data/sessions/` (nothing leaves your machine):
 
 ```bash
-# Baseline & aggregate metrics across all local sessions
-node dist/benchmark.mjs analyze --local
+# Baseline & aggregate metrics across recent local sessions (supports --days, --since 7d/yesterday/ISO)
+node dist/benchmark.mjs analyze --local --days 7
 
 # Compare sessions with vs. without cline-fast
 node dist/benchmark.mjs analyze --local --split-usage

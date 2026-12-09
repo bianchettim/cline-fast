@@ -305,5 +305,36 @@ describe("ClineCore native plugin (cline-fast)", () => {
     };
     assert.match(statusOut.reply, /profile: ollama-96k/);
     assert.match(statusOut.reply, /maxBytes=12000, snapshotMaxBytes=1400, schemaCompat=minimal/);
+    assert.match(statusOut.reply, /toolProfile: full/);
+
+    // Verify toolProfile preset ("minimal") filters registered tools
+    await fs.writeFile(
+      path.join(fakeHome, ".cline", "data", "settings", "cline-fast.json"),
+      JSON.stringify({ contextProfile: "ollama-64k", toolProfile: "minimal" }),
+      "utf8",
+    );
+    const minTools: AgentTool[] = [];
+    const minCommands: Array<{ name: string; description: string; handler: (i: string) => unknown }> = [];
+    const minPlugin = createClineFastPlugin({
+      env: { HOME: fakeHome, USERPROFILE: fakeHome },
+      pluginDir: process.cwd(),
+      enableUpdater: false,
+    });
+    await minPlugin.setup(
+      {
+        registerTool: (t) => minTools.push(t),
+        registerRule: () => {},
+        registerCommand: (c) => minCommands.push(c),
+      },
+      { session: { sessionId: "sess-minimal" }, workspaceInfo: { rootPath: wsDir } },
+    );
+    assert.deepEqual(
+      minTools.map((t) => t.name).sort(),
+      ["apply_edits", "batch_search", "run_checks"],
+    );
+    const minStatus = (await minCommands.find((c) => c.name === "fast-status")!.handler("")) as {
+      reply: string;
+    };
+    assert.match(minStatus.reply, /toolProfile: minimal/);
   });
 });

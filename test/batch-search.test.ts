@@ -1677,4 +1677,103 @@ describe("batch_search", () => {
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("supports symbol, related, enclosing, lockfile/minified default skip + opt-in, and git ls-tree/rev-list", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cline-fast-smart-search-"));
+    try {
+      await fs.mkdir(path.join(dir, "src"), { recursive: true });
+      await fs.mkdir(path.join(dir, "test"), { recursive: true });
+      await fs.writeFile(
+        path.join(dir, "src", "auth.ts"),
+        [
+          "export function verifyToken(raw: string): boolean {",
+          "  const ok = raw.length > 0;",
+          "  return ok;",
+          "}",
+        ].join("\n"),
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(dir, "src", "server.ts"),
+        [
+          'import { verifyToken } from "./auth.js";',
+          "export function handleRequest(tok: string): boolean {",
+          "  return verifyToken(tok);",
+          "}",
+        ].join("\n"),
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(dir, "test", "auth.test.ts"),
+        'import { verifyToken } from "../src/auth.js";\nconsole.log(verifyToken("x"));\n',
+        "utf8",
+      );
+      await fs.writeFile(path.join(dir, "package-lock.json"), '{"name":"verifyToken"}\n', "utf8");
+      await fs.writeFile(path.join(dir, "app.min.js"), "function verifyToken(){return 1}\n", "utf8");
+      await fs.writeFile(path.join(dir, "app.js.map"), '{"names":["verifyToken"]}\n', "utf8");
+
+      const symRes = await runBatchSearch({
+        cwd: dir,
+        queries: [{ type: "symbol", pattern: "verifyToken" }],
+      });
+      assert.equal(symRes.isError, false);
+      assert.match(symRes.text, /src\/auth\.ts/);
+      assert.match(symRes.text, /export function verifyToken/);
+
+      const relRes = await runBatchSearch({
+        cwd: dir,
+        queries: [{ type: "related", pattern: "src/auth.ts" }],
+      });
+      assert.equal(relRes.isError, false);
+      assert.match(relRes.text, /src\/server\.ts/);
+      assert.match(relRes.text, /test\/auth\.test\.ts/);
+
+      const encRes = await runBatchSearch(
+        {
+          cwd: dir,
+          queries: [{ type: "text", pattern: "raw.length", enclosing: true }],
+        },
+        { forceNodeFallback: true },
+      );
+      assert.equal(encRes.isError, false);
+      assert.match(encRes.text, /verifyToken/);
+
+      // Lockfiles, *.min.*, and *.map are skipped by default unless explicitly targeted
+      const skipRes = await runBatchSearch(
+        {
+          cwd: dir,
+          queries: [{ type: "text", pattern: "verifyToken" }],
+        },
+        { forceNodeFallback: true },
+      );
+      assert.doesNotMatch(skipRes.text, /package-lock\.json|app\.min\.js|app\.js\.map/);
+
+      const optInRes = await runBatchSearch(
+        {
+          cwd: dir,
+          queries: [{ type: "text", pattern: "verifyToken", glob: "package-lock.json" }],
+        },
+        { forceNodeFallback: true },
+      );
+      assert.match(optInRes.text, /package-lock\.json/);
+
+      execFileSync("git", ["init"], { cwd: dir, stdio: "ignore" });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir, stdio: "ignore" });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: dir, stdio: "ignore" });
+      execFileSync("git", ["add", "src/auth.ts"], { cwd: dir, stdio: "ignore" });
+      execFileSync("git", ["commit", "-m", "init"], { cwd: dir, stdio: "ignore" });
+      const gitRes = await runBatchSearch({
+        cwd: dir,
+        queries: [
+          { type: "git", pattern: "ls-tree -r --name-only HEAD" },
+          { type: "git", pattern: "rev-list --count HEAD" },
+        ],
+      });
+      assert.equal(gitRes.isError, false);
+      assert.match(gitRes.text, /src\/auth\.ts/);
+      assert.match(gitRes.text, /\b1\b/);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
 });

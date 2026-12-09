@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.3.5
+
+Ported `agy-fast` v0.3.5 core search, outline, check-runner, encoding, and CLI ergonomics features, aligned release version to `0.3.5`, and separated `--profile` (tool presets) from `--context-profile` (budget presets):
+
+- **Smart Code Search (`batch_search`)**:
+  - Added `type: "symbol"` (definition-first symbol lookup across codebases), `type: "related"` (imports, tests, and co-change discovery), and `enclosing: true` (expands enclosing function/class context on content matches).
+  - Increased `contextLines` cap from `10` to `20`.
+  - Excluded lockfiles (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, etc.), `*.min.*`, and `*.map` by default unless explicitly targeted via `path` or `glob`, added in-memory directory walk caching (`dirCache`) and extended read-only `git` (`ls-tree`, `grep`, `rev-list`, `cat-file`).
+- **Modular Outliner, Skeleton Mode & Symbol Slicing (`quick_outline`, `read_slices`)**:
+  - Ported the 13-module outliner architecture (`src/tools/outliners/*`) with expanded language/config support including Kotlin, C++, C#, Ruby, PHP, Bash, SQL, Dockerfile, Terraform/HCL, GraphQL, Protobuf, Prisma, TOML, and GDScript.
+  - Added `mode: "skeleton"` to `quick_outline` (signatures-only skeleton preview) and `symbols` shorthand (`"path::symbol"`, `"path::Class.method"`) to `read_slices`.
+- **Execution Control & Diagnostics (`run_checks`, `apply_edits`, `fs-utils`)**:
+  - Added `failFast` to `run_checks`, defaulted non-interactive check env to `CI=1` (overridable via empty `CI=`), added watch-mode hints, exit-0 signal hints (e.g. skipped/warning counters), and automatic error-context hydration on failures (`hydrateErrorContext` for `run_checks` and `apply_edits` inline `verify`).
+  - Added read-only `gb18030` decoding fallback, `NonUtf8FileError` messaging on edits, `EACCES`/`EPERM` permission-denied diagnostics, and clean active child-process teardown on MCP stdio shutdown (`terminateActiveChildren`).
+- **CLI & Profile Ergonomics (`--context-profile`, `--profile`, `--cli`, `install.mjs`, `benchmark.mjs`)**:
+  - Aligned `--profile <full|readonly|minimal>` to select tool presets (rejecting `--profile` + `--tools`) and renamed context/budget presets to `--context-profile <ollama-64k|ollama-96k|standard>` while preserving seamless backward compatibility for legacy `--profile ollama-64k|ollama-96k|standard`.
+  - Added `--json-b64`, inline `edit --path <file> --old <target> --new <replacement>` (`--replace-all`, `--start-line`, `--end-line`), `outline --skeleton`/`--mode`, `slice --symbol`, `search --symbol`/`--related`/`--enclosing`, `check --fail-fast`, and improved exit codes in `--cli`.
+  - Added persistent spill toggle (`config --spill on|off`), `--repo <url|default>`, `config --reset`, `doctor` `spillCache` reporting, `#178` untagged-ref checksum enforcement (`updater`), and relative `--since`/`--until` windows (`7d`, `24h`, `today`, `yesterday`) + `--days <N>` + `EACCES` hints in `benchmark.mjs`.
+
 ## v0.3.0
 
 Includes **Local Code Mode (`run_script`)** plus ported core upgrades from `agy-fast` v0.3.4 adapted for Cline Desktop, Cline CLI, and local Ollama workflows:

@@ -1043,7 +1043,7 @@ describe("run_checks", () => {
       const longArgPad = "arg_".repeat(180);
       const allPassSpillRes = await runChecks({
         outputMode: "compact",
-        maxChars: 8000,
+        maxChars: 1500,
         concurrency: 4,
         commands: Array.from({ length: 12 }, (_, i) => ({
           name: `suite-${String(i + 1).padStart(2, "0")}`,
@@ -1140,6 +1140,88 @@ describe("run_checks", () => {
       else process.env.CLINE_FAST_CACHE_DIR = prevCacheDir;
       if (prevSpill === undefined) delete process.env.CLINE_FAST_SPILL;
       else process.env.CLINE_FAST_SPILL = prevSpill;
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports failFast, CI=1 default + override, watch hints, exit-0 signals, and error-context hydration", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "cline-fast-checks-v035-"));
+    try {
+      await fs.writeFile(
+        path.join(tmpDir, "buggy.ts"),
+        ["const a = 1;", "const broken = oops;", "const c = 3;"].join("\n"),
+        "utf8",
+      );
+
+      // failFast stops queued commands
+      const failFastRes = await runChecks({
+        cwd: tmpDir,
+        concurrency: 1,
+        failFast: true,
+        commands: [
+          { name: "first-fail", command: `${nodeBin} -e "process.exit(1)"` },
+          { name: "second-skip", command: `${nodeBin} -e "console.log('SHOULD_' + 'NOT_RUN')"` },
+        ],
+      });
+      assert.match(failFastRes.text, /first-fail/);
+      assert.match(failFastRes.text, /skipped \(failFast\)/);
+      assert.doesNotMatch(failFastRes.text, /SHOULD_NOT_RUN/);
+
+      // CI=1 by default, overridable via CI=
+      const ciRes = await runChecks({
+        cwd: tmpDir,
+        commands: [
+          { name: "ci-default", command: `${nodeBin} -e "console.log('CI=' + process.env.CI)"` },
+          ...(process.platform !== "win32"
+            ? [{ name: "ci-clear", command: `CI= ${nodeBin} -e "console.log('CI=' + process.env.CI)"` }]
+            : []),
+        ],
+      });
+      assert.match(ciRes.text, /CI=1/);
+      if (process.platform !== "win32") {
+        assert.match(ciRes.text, /CI=\n|CI=$/m);
+      }
+
+      // Error-context hydration and watch-mode timeout hint
+      const sleepWatchPath = path.join(tmpDir, "sleep-watch.mjs");
+      await fs.writeFile(sleepWatchPath, "setTimeout(() => {}, 5000);\n", "utf8");
+      const hydrateRes = await runChecks({
+        cwd: tmpDir,
+        commands: [
+          {
+            name: "tsc-sim",
+            command: `${nodeBin} -e "console.error('buggy.ts(2,16): error TS2304: Cannot find name oops'); process.exit(1);"`,
+          },
+        ],
+      });
+      assert.match(hydrateRes.text, /const broken = oops;/);
+
+      const watchRes = await runChecks({
+        cwd: tmpDir,
+        timeoutSec: 1,
+        commands: [
+          {
+            name: "watch-sim",
+            command: `${nodeBin} ${JSON.stringify(sleepWatchPath)} --watch`,
+          },
+        ],
+      });
+      assert.match(watchRes.text, /TIMED OUT/);
+      assert.match(watchRes.text, /Hint:.*watch|dev server/i);
+
+      // Exit-0 warning/skipped signal surfaced
+      const sigRes = await runChecks({
+        cwd: tmpDir,
+        commands: [
+          {
+            name: "warn-ok",
+            command: `${nodeBin} -e "console.log('Tests: 10 passed, 2 skipped, 1 warning');"`,
+          },
+        ],
+      });
+      assert.equal(sigRes.isError, false);
+      assert.match(sigRes.text, /2 skipped|1 warning/);
+    } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });

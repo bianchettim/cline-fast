@@ -567,7 +567,7 @@ describe("read_slices", () => {
     );
     assert.match(denseRes.text, /module_29\.ts/);
     assert.match(denseRes.text, /more top-level symbols in L\d+-L25 omitted; use batch_search or read_files/);
-    assert.match(denseRes.text, /batch 10-20 files per call/);
+    assert.match(denseRes.text, /batch <=5-8 files or use mode="skeleton"/);
   });
 
   it("extracts Godot GDScript (.gd) outlines across comments, triple strings, nested inner classes, multiline enums, and Windows BOM/CRLF", async () => {
@@ -1563,6 +1563,75 @@ describe("read_slices", () => {
       assert.match(edge.text, /odd\.txt\nERROR: Malformed UTF-16 file cannot be read as text: .*\[UTF-16 LE\]/);
       assert.match(edge.text, /lone\.txt\nERROR: Malformed UTF-16 file cannot be read as text: .*\[UTF-16 LE\]/);
       assert.match(edge.text, /bin\.dat\nERROR: Binary file cannot be read as text:/);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports mode='skeleton', read_slices.symbols shorthand, and SQL/Kotlin/Dockerfile/Terraform outlines", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cline-fast-v035-outlines-"));
+    try {
+      await fs.writeFile(
+        path.join(dir, "mod.ts"),
+        [
+          "export function greet(name: string): string {",
+          '  const prefix = "hi";',
+          "  return `${prefix} ${name}`;",
+          "}",
+          "",
+          "export class Worker {",
+          "  run(id: number): number {",
+          "    const doubled = id * 2;",
+          "    return doubled;",
+          "  }",
+          "}",
+        ].join("\n"),
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(dir, "schema.sql"),
+        "CREATE TABLE users (\n  id INT PRIMARY KEY\n);\nCREATE FUNCTION get_user() RETURNS INT AS $$ SELECT 1; $$ LANGUAGE SQL;\n",
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(dir, "App.kt"),
+        "class Service {\n  fun ping(): String {\n    return \"pong\"\n  }\n}\n",
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(dir, "Dockerfile"),
+        "FROM node:22-alpine AS base\nRUN node -v\nFROM base AS runtime\nCMD [\"node\"]\n",
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(dir, "main.tf"),
+        'resource "aws_s3_bucket" "logs" {\n  bucket = "demo-logs"\n}\n',
+        "utf8",
+      );
+
+      const skel = await runQuickOutline({ cwd: dir, paths: ["mod.ts"], mode: "skeleton" });
+      assert.equal(skel.isError, false);
+      assert.match(skel.text, /## Skeleton: mod\.ts/);
+      assert.match(skel.text, /export function greet/);
+      assert.doesNotMatch(skel.text, /const doubled/);
+
+      const symRes = await runReadSlices({
+        cwd: dir,
+        symbols: ["mod.ts::greet", "mod.ts::Worker.run"],
+      });
+      assert.equal(symRes.isError, false);
+      assert.match(symRes.text, /return `\$\{prefix\} \$\{name\}`;/);
+      assert.match(symRes.text, /const doubled = id \* 2;/);
+
+      const multiLang = await runQuickOutline({
+        cwd: dir,
+        paths: ["schema.sql", "App.kt", "Dockerfile", "main.tf"],
+      });
+      assert.equal(multiLang.isError, false);
+      assert.match(multiLang.text, /users/);
+      assert.match(multiLang.text, /Service|ping/);
+      assert.match(multiLang.text, /base|runtime/);
+      assert.match(multiLang.text, /aws_s3_bucket|logs/);
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }

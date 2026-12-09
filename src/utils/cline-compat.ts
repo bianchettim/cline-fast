@@ -95,7 +95,7 @@ export function buildToolDefinitions(opts: {
     {
       name: "batch_search",
       timeoutMs: 65_000,
-      description: `PREFERRED over search_codebase and shell grep/rg/find/ls/git: run up to 20 parallel queries in 1 call (text, regex, glob, fuzzy paths, read-only git). ${cwdNote} Output <= ${maxBytes}B UTF-8.`,
+      description: `PREFERRED over search_codebase and shell grep/rg/find/ls/git: run up to 20 parallel queries in 1 call (text, regex, symbol, related, glob, fuzzy paths, read-only git; enclosing:true for fn/class scope; skips lockfiles/*.min.*/*.map). ${cwdNote} Output <= ${maxBytes}B UTF-8.`,
       inputSchema: {
         type: "object",
         properties: {
@@ -109,12 +109,13 @@ export function buildToolDefinitions(opts: {
               properties: {
                 type: {
                   type: "string",
-                  enum: ["text", "regex", "glob", "fuzzy", "git"],
+                  enum: ["text", "regex", "symbol", "related", "glob", "fuzzy", "git"],
                 },
                 pattern: { type: "string" },
                 path: { type: "string" },
                 glob: { type: "string" },
                 multiline: { type: "boolean" },
+                enclosing: { type: "boolean" },
                 outputMode: {
                   type: "string",
                   enum: ["content", "files_with_matches", "count"],
@@ -122,7 +123,7 @@ export function buildToolDefinitions(opts: {
                 fileType: { type: "string" },
                 sortBy: { type: "string", enum: ["path", "mtime"] },
                 caseSensitive: { type: "boolean" },
-                contextLines: { type: "integer", minimum: 0, maximum: 10 },
+                contextLines: { type: "integer", minimum: 0, maximum: 20 },
                 maxResults: { type: "integer", minimum: 1, maximum: 200 },
               },
               required: ["type", "pattern"],
@@ -190,7 +191,7 @@ export function buildToolDefinitions(opts: {
     {
       name: "quick_outline",
       timeoutMs: 30_000,
-      description: `PREFERRED over shell grep "def "/"function" or full read_files on files >300 lines: extract symbol/section [startLine, endLine] maps across up to 40 files before targeted read_files(start_line, end_line). ${cwdNote} Default maxChars=${defaultMaxChars}.`,
+      description: `PREFERRED over shell grep "def "/"function" or full read_files on files >300 lines: extract symbol/section [startLine, endLine] maps or signatures-only skeleton (mode="skeleton") across files (prefer 5-8 medium/large, max 40) before read_files/read_slices. ${cwdNote} Default maxChars=${defaultMaxChars}.`,
       inputSchema: {
         type: "object",
         properties: {
@@ -201,6 +202,7 @@ export function buildToolDefinitions(opts: {
             maxItems: 40,
             items: { type: "string" },
           },
+          mode: { type: "string", enum: ["outline", "skeleton"] },
           maxChars: { type: "integer", minimum: 1000, maximum: maxBytes },
         },
         required: ["paths"],
@@ -209,7 +211,7 @@ export function buildToolDefinitions(opts: {
     {
       name: "read_slices",
       timeoutMs: 30_000,
-      description: `Batch symbol outlines (up to 40 files) plus small <=120-line slices (lineRanges: 'path:start-end,s2-e2'). For >150 known lines, use built-in read_files(start_line, end_line). ${cwdNote}`,
+      description: `Batch symbol outlines (prefer 5-8, max 40), direct symbol bodies (symbols: 'path::sym1,Cls.m'), plus small <=120-line slices (lineRanges: 'path:start-end,s2-e2'). For >150 known lines, use built-in read_files(start_line, end_line). ${cwdNote}`,
       inputSchema: {
         type: "object",
         properties: {
@@ -217,6 +219,11 @@ export function buildToolDefinitions(opts: {
           outlines: {
             type: "array",
             maxItems: 40,
+            items: { type: "string" },
+          },
+          symbols: {
+            type: "array",
+            maxItems: 30,
             items: { type: "string" },
           },
           slices: {
@@ -252,7 +259,7 @@ export function buildToolDefinitions(opts: {
     {
       name: "run_checks",
       timeoutMs: (budgetSec + 10) * 1000,
-      description: `PREFERRED over multiple run_commands for >=2 independent build/lint/test/diagnostic/SSH commands: run up to 12 commands concurrently (shared ${budgetSec}s budget). 'compact' (default) collapses passes and folds failures; 'full' keeps stdout. ${cwdNote}`,
+      description: `PREFERRED over multiple run_commands for >=2 independent build/lint/test/diagnostic/SSH commands (single short cmd -> run_commands): run up to 12 commands concurrently (shared ${budgetSec}s budget, CI=1 default). 'compact' (default) folds failures; 'full' keeps stdout; failFast stops on first failure. ${cwdNote}`,
       inputSchema: {
         type: "object",
         properties: {
@@ -283,6 +290,7 @@ export function buildToolDefinitions(opts: {
             maximum: budgetSec,
           },
           outputMode: { type: "string", enum: ["compact", "full"] },
+          failFast: { type: "boolean" },
           maxChars: { type: "integer", minimum: 500, maximum: maxBytes },
         },
         required: ["commands"],

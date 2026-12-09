@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { promises as fs } from "node:fs";
 import os from "node:os";
@@ -5,6 +6,7 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import {
   analyzeClineSessions,
+  countLogicalActions,
   discoverClineSessions,
   formatCompareReport,
   formatMetricsReport,
@@ -253,5 +255,36 @@ describe("Cline session benchmark analyzer", () => {
     assert.match(cmp, /Output cutoffs:\s+1 -> 0/);
     assert.match(cmp, /Compaction drops>10K:\s+1 -> 0/);
     assert.match(cmp, /Duplicate read_files:\s+2 -> 0/);
+
+    // read_slices.symbols logical action counting
+    assert.equal(countLogicalActions("read_slices", { symbols: ["a.ts::fn1", "b.ts::fn2"] }), 2);
+
+    // Benchmark CLI --days, relative --since, --since=..., and --days + --since conflict
+    const benchBin = path.resolve(process.cwd(), "dist", "benchmark.mjs");
+    const sinceDaysRes = spawnSync(
+      process.execPath,
+      [benchBin, "analyze", "--local", "--data-dir", dataDir, "--since=2026-11-19", "--json"],
+      { encoding: "utf8" },
+    );
+    assert.equal(sinceDaysRes.status, 0, sinceDaysRes.stderr);
+    assert.equal(JSON.parse(sinceDaysRes.stdout).sessions, 2);
+
+    const daysRes = spawnSync(
+      process.execPath,
+      [benchBin, "analyze", "--local", "--data-dir", dataDir, "--days", "3650", "--since", "2020-01-01"],
+      { encoding: "utf8" },
+    );
+    assert.equal(daysRes.status, 1);
+    assert.match(daysRes.stderr, /--days cannot be combined with --since/);
+
+    const relRes = spawnSync(
+      process.execPath,
+      [benchBin, "analyze", "--local", "--data-dir", dataDir, "--since", "7d", "--until", "today"],
+      { encoding: "utf8" },
+    );
+    assert.ok(relRes.status === 0 || /No Cline sessions/i.test(relRes.stderr) || /sessions/i.test(relRes.stdout));
+    const helpRes = spawnSync(process.execPath, [benchBin, "--help"], { encoding: "utf8" });
+    assert.equal(helpRes.status, 0);
+    assert.match(helpRes.stdout, /--days <N>/);
   });
 });

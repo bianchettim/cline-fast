@@ -218,4 +218,93 @@ describe("cline-fast --cli direct runner", () => {
     assert.match(unknownSlice.stderr, /Unknown option '--definitely-unknown' for 'read_slices'\. Valid flags:/);
     assert.doesNotMatch(unknownSlice.stderr, /Pass .* instead|Use --outline/);
   });
+
+  it("supports v0.3.5 flags (--json-b64, inline edit, --skeleton, --symbol, --fail-fast) and shouldCliExitNonZero section logic", async () => {
+    const cliB64Dir = await fs.mkdtemp(path.join(os.tmpdir(), "cline-fast-cli-v035-"));
+    try {
+      await fs.writeFile(
+        path.join(cliB64Dir, "sample.ts"),
+        [
+          "export function greetUser(name: string): string {",
+          '  const prefix = "hello";',
+          "  return `${prefix} ${name}`;",
+          "}",
+        ].join("\n"),
+        "utf8",
+      );
+
+      // 1. outline --skeleton and slice --symbol
+      const skelRes = await runCliSubprocess(["outline", "--skeleton", "sample.ts"], { cwd: cliB64Dir });
+      assert.equal(skelRes.code, 0, skelRes.stderr);
+      assert.match(skelRes.stdout, /## Skeleton: sample\.ts/);
+      assert.match(skelRes.stdout, /greetUser/);
+
+      const symSliceRes = await runCliSubprocess(["slice", "--symbol", "sample.ts::greetUser"], { cwd: cliB64Dir });
+      assert.equal(symSliceRes.code, 0, symSliceRes.stderr);
+      assert.match(symSliceRes.stdout, /const prefix = "hello"/);
+
+      // 2. search --symbol / --enclosing and --json-b64
+      const symSearchRes = await runCliSubprocess(["search", "--symbol", "greetUser", "--enclosing"], { cwd: cliB64Dir });
+      assert.equal(symSearchRes.code, 0, symSearchRes.stderr);
+      assert.match(symSearchRes.stdout, /sample\.ts/);
+
+      const b64Payload = Buffer.from(
+        JSON.stringify({ queries: [{ type: "text", pattern: "prefix" }] }),
+        "utf8",
+      ).toString("base64");
+      const b64Res = await runCliSubprocess(["search", "--json-b64", b64Payload], { cwd: cliB64Dir });
+      assert.equal(b64Res.code, 0, b64Res.stderr);
+      assert.match(b64Res.stdout, /const prefix = "hello"/);
+
+      // 3. inline edit --path --old --new
+      const inlineEditRes = await runCliSubprocess(
+        ["edit", "--path", "sample.ts", "--old", 'const prefix = "hello";', "--new", 'const prefix = "hi";', "--diff"],
+        { cwd: cliB64Dir },
+      );
+      assert.equal(inlineEditRes.code, 0, inlineEditRes.stderr);
+      assert.match(inlineEditRes.stdout, /Applied edits to 1 file/);
+      assert.match(await fs.readFile(path.join(cliB64Dir, "sample.ts"), "utf8"), /const prefix = "hi";/);
+
+      // 4. check --fail-fast
+      const ffRes = await runCliSubprocess(
+        [
+          "check",
+          "--fail-fast",
+          "--concurrency",
+          "1",
+          `${JSON.stringify(process.execPath)} -e "process.exit(1)"`,
+          `${JSON.stringify(process.execPath)} -e "console.log('SKIPPED_' + 'TAIL')"`,
+        ],
+        { cwd: cliB64Dir },
+      );
+      assert.equal(ffRes.code, 1);
+      assert.match(ffRes.stdout, /skipped \(failFast\)/);
+      assert.doesNotMatch(ffRes.stdout, /SKIPPED_TAIL/);
+
+      // 5. shouldCliExitNonZero all-error vs mixed sections
+      assert.equal(
+        shouldCliExitNonZero("quick_outline", {
+          isError: false,
+          text: "## Outline: missing.ts\nERROR: File not found\n",
+        }),
+        true,
+      );
+      assert.equal(
+        shouldCliExitNonZero("quick_outline", {
+          isError: false,
+          text: "## Outline: missing.ts\nERROR: File not found\n\n## Outline: ok.ts (1 lines)\nL1 [function] ok\n",
+        }),
+        false,
+      );
+      assert.equal(
+        shouldCliExitNonZero("batch_search", {
+          isError: false,
+          text: "## Query 1 [git] log -1 --format=%s\nabc123 ERROR: benign commit subject\n",
+        }),
+        false,
+      );
+    } finally {
+      await fs.rm(cliB64Dir, { recursive: true, force: true });
+    }
+  });
 });

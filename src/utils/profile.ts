@@ -20,10 +20,20 @@ export type ClineFastToolName = (typeof ALL_TOOLS)[number];
 const ALL_TOOL_SET = new Set<string>(ALL_TOOLS);
 
 export type ClineFastProfileName = "ollama-64k" | "ollama-96k" | "standard";
+export type ContextProfileName = ClineFastProfileName;
+export type ToolProfileName = "full" | "readonly" | "minimal";
 export type SchemaCompatMode = "standard" | "minimal";
+
+export const TOOL_PROFILES: Record<ToolProfileName, readonly ClineFastToolName[]> = {
+  full: [...CORE_TOOLS],
+  readonly: ["batch_search", "quick_outline", "read_slices"],
+  minimal: ["batch_search", "apply_edits", "run_checks"],
+};
 
 export interface ProfileDefaults {
   profile: ClineFastProfileName;
+  contextProfile: ClineFastProfileName;
+  toolProfile: ToolProfileName;
   maxBytes: number;
   maxSnapshotBytes: number;
   schemaCompat: SchemaCompatMode;
@@ -38,6 +48,8 @@ export interface ProfileDefaults {
 export const PROFILE_DEFAULTS: Record<ClineFastProfileName, ProfileDefaults> = {
   "ollama-64k": {
     profile: "ollama-64k",
+    contextProfile: "ollama-64k",
+    toolProfile: "full",
     maxBytes: 8_000,
     maxSnapshotBytes: 1_200,
     schemaCompat: "minimal",
@@ -50,6 +62,8 @@ export const PROFILE_DEFAULTS: Record<ClineFastProfileName, ProfileDefaults> = {
   },
   "ollama-96k": {
     profile: "ollama-96k",
+    contextProfile: "ollama-96k",
+    toolProfile: "full",
     maxBytes: 12_000,
     maxSnapshotBytes: 1_400,
     schemaCompat: "minimal",
@@ -62,6 +76,8 @@ export const PROFILE_DEFAULTS: Record<ClineFastProfileName, ProfileDefaults> = {
   },
   standard: {
     profile: "standard",
+    contextProfile: "standard",
+    toolProfile: "full",
     maxBytes: 16_000,
     maxSnapshotBytes: 1_600,
     schemaCompat: "standard",
@@ -75,7 +91,9 @@ export const PROFILE_DEFAULTS: Record<ClineFastProfileName, ProfileDefaults> = {
 };
 
 export interface ClineFastUserConfig {
-  profile?: ClineFastProfileName;
+  profile?: ClineFastProfileName | ToolProfileName;
+  contextProfile?: ClineFastProfileName;
+  toolProfile?: ToolProfileName;
   maxBytes?: number;
   maxSnapshotBytes?: number;
   schemaCompat?: SchemaCompatMode;
@@ -94,12 +112,17 @@ export interface ResolvedClineFastConfig extends ProfileDefaults {
 }
 
 export function resolveEnabledTools(
-  config: Pick<ResolvedClineFastConfig, "tools" | "codeMode">,
+  config: Pick<ResolvedClineFastConfig, "tools" | "codeMode" | "toolProfile">,
   overrideTools?: ReadonlySet<ClineFastToolName>,
 ): Set<ClineFastToolName> {
   const explicit = overrideTools ?? config.tools;
   if (explicit) return new Set(explicit);
-  return new Set<ClineFastToolName>(config.codeMode ? ALL_TOOLS : CORE_TOOLS);
+  const preset = TOOL_PROFILES[config.toolProfile ?? "full"] ?? CORE_TOOLS;
+  const out = new Set<ClineFastToolName>(preset);
+  if (config.codeMode && (config.toolProfile ?? "full") === "full") {
+    out.add("run_script");
+  }
+  return out;
 }
 
 export function getClineHomeDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -134,6 +157,15 @@ export function parseProfileName(raw: unknown): ClineFastProfileName | null {
   if (v === "ollama-64k" || v === "ollama64k" || v === "ollama") return "ollama-64k";
   if (v === "ollama-96k" || v === "ollama96k") return "ollama-96k";
   if (v === "standard" || v === "default" || v === "cloud") return "standard";
+  return null;
+}
+
+export const parseContextProfile = parseProfileName;
+
+export function parseToolProfile(raw: unknown): ToolProfileName | null {
+  if (typeof raw !== "string") return null;
+  const v = raw.trim().toLowerCase();
+  if (v === "full" || v === "readonly" || v === "minimal") return v;
   return null;
 }
 
@@ -232,14 +264,21 @@ function mergeConfigLayer(
 ): ResolvedClineFastConfig {
   if (!layer) return base;
   let next: ResolvedClineFastConfig = { ...base };
-  const profile = parseProfileName(layer.profile);
-  if (profile) {
+  const contextProfile =
+    parseProfileName(layer.contextProfile) ?? parseProfileName(layer.profile);
+  if (contextProfile) {
     next = {
-      ...PROFILE_DEFAULTS[profile],
+      ...PROFILE_DEFAULTS[contextProfile],
+      toolProfile: next.toolProfile,
       codeMode: next.codeMode,
       tools: next.tools,
       configSource: sourceTag,
     };
+  }
+  const toolProfile =
+    parseToolProfile(layer.toolProfile) ?? parseToolProfile(layer.profile);
+  if (toolProfile) {
+    next.toolProfile = toolProfile;
   }
   const maxBytes = clampBoundedInt(layer.maxBytes, 1_000, 32_000);
   if (maxBytes !== undefined) next.maxBytes = maxBytes;
@@ -283,14 +322,25 @@ function applyEnvLayer(
   let next: ResolvedClineFastConfig = { ...base };
   let touched = false;
 
-  const envProfile = parseProfileName(env.CLINE_FAST_PROFILE);
-  if (envProfile) {
+  const envContextProfile =
+    parseProfileName(env.CLINE_FAST_CONTEXT_PROFILE) ??
+    parseProfileName(env.CLINE_FAST_PROFILE);
+  if (envContextProfile) {
     next = {
-      ...PROFILE_DEFAULTS[envProfile],
+      ...PROFILE_DEFAULTS[envContextProfile],
+      toolProfile: next.toolProfile,
       codeMode: next.codeMode,
       tools: next.tools,
       configSource: "env",
     };
+    touched = true;
+  }
+
+  const envToolProfile =
+    parseToolProfile(env.CLINE_FAST_TOOL_PROFILE) ??
+    parseToolProfile(env.CLINE_FAST_PROFILE);
+  if (envToolProfile) {
+    next.toolProfile = envToolProfile;
     touched = true;
   }
 

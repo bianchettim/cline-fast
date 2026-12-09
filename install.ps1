@@ -1,7 +1,7 @@
 # cline-fast one-command installer for Windows PowerShell
 # Local usage:
 #   .\install.ps1
-#   .\install.ps1 --mode mcp --profile ollama-64k
+#   .\install.ps1 --mode mcp --context-profile ollama-64k
 #   .\install.ps1 doctor
 #   .\install.ps1 uninstall
 # Remote usage:

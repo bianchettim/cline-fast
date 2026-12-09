@@ -58,7 +58,7 @@ export const CODE_MODE_API_DTS = [
   "  readLines(path: string, startLine?: number, endLine?: number): Promise<LineSlice>;",
   "  readSpill(spillPath: string, startLine?: number, endLine?: number): Promise<LineSlice>;",
   "  search(input: Record<string, unknown> | Array<Record<string, unknown>>): Promise<FastResult>;",
-  "  outline(input: string | string[] | { paths: string[]; maxChars?: number }): Promise<FastResult>;",
+  "  outline(input: string | string[] | { paths: string[]; mode?: \"outline\" | \"skeleton\"; maxChars?: number }): Promise<FastResult>;",
   "  slices(input: string[] | Record<string, unknown>): Promise<FastResult>;",
   "  edit(input: { edits: Array<Record<string, unknown>>; dryRun?: boolean; bestEffort?: boolean; diff?: boolean; verify?: string }): Promise<FastResult>;",
   "  check(commands: string[] | Record<string, unknown>): Promise<FastResult>;",

@@ -4,6 +4,7 @@ import {
   parseMcpServerCliArgs,
   printMcpServerHelp,
 } from "./mcp-server-core.js";
+import { terminateActiveChildren } from "./utils/exec-utils.js";
 
 export {
   ALL_MCP_TOOLS,
@@ -42,6 +43,8 @@ function main(): void {
 
   const server = createClineFastServer({
     profile: cliParsed.profile,
+    contextProfile: cliParsed.contextProfile,
+    toolProfile: cliParsed.toolProfile,
     schemaCompat: cliParsed.schemaCompat,
     maxBytes: cliParsed.maxBytes,
     codeMode: cliParsed.codeMode,
@@ -49,20 +52,24 @@ function main(): void {
   });
   let flushing = false;
   const exitImmediately = () => {
+    terminateActiveChildren();
     process.exit(0);
   };
   const flushAndExit = () => {
     if (flushing) return;
     flushing = true;
     const failsafe = setTimeout(() => {
+      terminateActiveChildren();
       process.exit(0);
     }, 150);
     failsafe.unref();
     try {
       process.stdout.end(() => {
+        terminateActiveChildren();
         process.exit(0);
       });
     } catch {
+      terminateActiveChildren();
       process.exit(0);
     }
   };

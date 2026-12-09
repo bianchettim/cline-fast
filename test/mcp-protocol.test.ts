@@ -187,7 +187,7 @@ describe("cline-fast MCP stdio server", () => {
     assert.ok(JSON.stringify(tools[0]!.inputSchema).includes('"minItems"'));
   });
 
-  it("supports --profile ollama-96k with minimal schema and v0.3.0 serverInfo", async () => {
+  it("supports --profile ollama-96k with minimal schema and v0.3.5 serverInfo", async () => {
     const res = await sendMessages(
       [
         {
@@ -203,7 +203,7 @@ describe("cline-fast MCP stdio server", () => {
     assert.equal(res.code, 0, res.stderr);
     const parsed = res.stdout.trim().split("\n").map((l) => JSON.parse(l));
     const init = parsed.find((m) => m.id === 1);
-    assert.equal(init.result.serverInfo.version, "0.3.0");
+    assert.equal(init.result.serverInfo.version, "0.3.5");
     const list = parsed.find((m) => m.id === 2);
     const tools = list.result.tools as Array<{ name: string; inputSchema: Record<string, unknown> }>;
     assert.equal(tools.length, 5);
@@ -272,5 +272,51 @@ describe("cline-fast MCP stdio server", () => {
     } finally {
       await fs.rm(targetDir, { recursive: true, force: true });
     }
+  });
+
+  it("supports --context-profile and --profile full|readonly|minimal (and rejects --profile + --tools)", async () => {
+    const roRes = await sendMessages(
+      [
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "test", version: "1" } },
+        },
+        { jsonrpc: "2.0", id: 2, method: "tools/list" },
+      ],
+      ["--context-profile", "ollama-96k", "--profile", "readonly"],
+    );
+    assert.equal(roRes.code, 0, roRes.stderr);
+    const roParsed = roRes.stdout.trim().split("\n").map((l) => JSON.parse(l));
+    const roTools = roParsed.find((m) => m.id === 2).result.tools as Array<{ name: string }>;
+    assert.deepEqual(
+      roTools.map((t) => t.name).sort(),
+      ["batch_search", "quick_outline", "read_slices"],
+    );
+
+    const minRes = await sendMessages(
+      [
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "test", version: "1" } },
+        },
+        { jsonrpc: "2.0", id: 2, method: "tools/list" },
+      ],
+      ["--profile=minimal"],
+    );
+    assert.equal(minRes.code, 0, minRes.stderr);
+    const minParsed = minRes.stdout.trim().split("\n").map((l) => JSON.parse(l));
+    const minTools = minParsed.find((m) => m.id === 2).result.tools as Array<{ name: string }>;
+    assert.deepEqual(
+      minTools.map((t) => t.name).sort(),
+      ["apply_edits", "batch_search", "run_checks"],
+    );
+
+    const conflictRes = await sendMessages([], ["--profile", "readonly", "--tools", "batch_search"]);
+    assert.equal(conflictRes.code, 1);
+    assert.match(conflictRes.stderr, /Cannot combine --profile and --tools/);
   });
 });

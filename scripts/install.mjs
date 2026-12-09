@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from "node:child_process";
-import fsSync, { promises as fs } from "node:fs";
+import fsSync, { constants as fsConstants, promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -15,6 +15,12 @@ const BIN_SHIM_SPECS = [
   { name: "cline-fast", relTarget: path.join("scripts", "install.mjs") },
   { name: "cline-fast-mcp", relTarget: path.join("dist", "mcp-server.mjs") },
 ];
+const CONTEXT_PROFILES = ["ollama-64k", "ollama-96k", "standard"];
+const TOOL_PROFILES = {
+  full: ["batch_search", "apply_edits", "read_slices", "quick_outline", "run_checks"],
+  readonly: ["batch_search", "quick_outline", "read_slices"],
+  minimal: ["batch_search", "apply_edits", "run_checks"],
+};
 const ALL_TOOLS = [
   "batch_search",
   "apply_edits",
@@ -22,6 +28,31 @@ const ALL_TOOLS = [
   "quick_outline",
   "run_checks",
   "run_script",
+];
+const SPILL_FILENAME_RE = /^spill-\d+-[a-z0-9_-]+-[0-9a-f]+\.txt$/;
+const SPILL_TTL_MS = 24 * 60 * 60 * 1000;
+const SPILL_SCAN_MAX_ENTRIES = 200;
+const SPILL_CONFIG_MAX_BYTES = 64 * 1024;
+const SPILL_DISABLED_VALUES = new Set(["0", "off", "false", "no"]);
+const SPILL_ENABLED_VALUES = new Set(["1", "on", "true", "yes"]);
+const STAGING_DIR_RE = /^staging-\d+-\d+$/;
+const DEFAULT_REPO_URL = "https://github.com/bianchettim/cline-fast.git";
+const CONTROL_CHAR_RE = /[\0\r\n]/;
+const REPO_RESET_TOKENS = new Set(["default", "none", "clear", "reset"]);
+const PROFILE_CONFIG_PREFERENCE_KEYS = [
+  "profile",
+  "contextProfile",
+  "toolProfile",
+  "maxBytes",
+  "schemaCompat",
+  "codeMode",
+  "tools",
+];
+const UPDATER_CONFIG_PREFERENCE_KEYS = [
+  "autoUpdate",
+  "channel",
+  "repoUrl",
+  "spill",
 ];
 
 const RUNTIME_FILES = [
@@ -189,9 +220,218 @@ async function statSafe(p) {
   }
 }
 
-async function isDirSafe(p) {
-  const st = await statSafe(p);
-  return Boolean(st?.isDirectory());
+function isDirSafe(p) {
+  return statSafe(p).then((st) => Boolean(st?.isDirectory()));
+}
+
+function isValidRepoUrlFormat(trimmed) {
+  if (!trimmed || trimmed.startsWith("-") || CONTROL_CHAR_RE.test(trimmed)) {
+    return false;
+  }
+  if (/^(?:https?|ssh|git):\/\/\S+$/i.test(trimmed)) return true;
+  if (/^file:\/\/.+$/i.test(trimmed)) return true;
+  if (/^[^@\s/:]+@[^:\s/]+:\S+$/.test(trimmed)) return true;
+  if (/^(?:\/|\.\.?[\\/]|~[\\/]|[A-Za-z]:[\\/]|\\\\)/.test(trimmed)) return true;
+  return false;
+}
+
+function parseSpillFlagValue(raw) {
+  const norm = String(raw ?? "").trim().toLowerCase();
+  if (norm === "on" || norm === "true" || norm === "1") return true;
+  if (norm === "off" || norm === "false" || norm === "0") return false;
+  return null;
+}
+
+function parseSpillConfigValue(val) {
+  if (typeof val === "boolean") return val;
+  if (typeof val === "string") {
+    const norm = val.trim().toLowerCase();
+    if (!norm) return null;
+    if (SPILL_DISABLED_VALUES.has(norm)) return false;
+    if (SPILL_ENABLED_VALUES.has(norm)) return true;
+  }
+  return null;
+}
+
+function isOwnedByCurrentUser(st) {
+  return process.platform === "win32" || st.uid === process.getuid();
+}
+
+function isSafeOwnedEntry(st, kind) {
+  if (!st || st.isSymbolicLink()) return false;
+  const rightType = kind === "dir" ? st.isDirectory() : st.isFile();
+  return rightType && isOwnedByCurrentUser(st);
+}
+
+function formatByteSize(bytes) {
+  if (bytes >= 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+  }
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  }
+  if (bytes >= 1024) {
+    return `${(bytes / 1024).toFixed(1)} KiB`;
+  }
+  return `${bytes} B`;
+}
+
+async function verifySafeCacheDir(cacheDir, ownedDirs) {
+  if (!cacheDir || CONTROL_CHAR_RE.test(cacheDir)) {
+    return { safeDir: null, unsafe: false };
+  }
+  for (const dir of ownedDirs) {
+    const st = await lstatSafe(dir);
+    if (!st) return { safeDir: null, unsafe: false };
+    if (!isSafeOwnedEntry(st, "dir")) return { safeDir: null, unsafe: true };
+  }
+  try {
+    const realCache = await fs.realpath(cacheDir);
+    const realSt = await lstatSafe(realCache);
+    if (!realSt) return { safeDir: null, unsafe: false };
+    return isSafeOwnedEntry(realSt, "dir")
+      ? { safeDir: realCache, unsafe: false }
+      : { safeDir: null, unsafe: true };
+  } catch {
+    return { safeDir: null, unsafe: false };
+  }
+}
+
+async function readSafeCacheConfigJson(safeCacheDir) {
+  const configPath = path.join(safeCacheDir, "config.json");
+  const st = await lstatSafe(configPath).catch(() => null);
+  if (!st || !isSafeOwnedEntry(st, "file") || st.size > SPILL_CONFIG_MAX_BYTES) {
+    return null;
+  }
+  const noFollow =
+    process.platform !== "win32" && typeof fsConstants.O_NOFOLLOW === "number"
+      ? fsConstants.O_NOFOLLOW
+      : 0;
+  let fh;
+  try {
+    fh = await fs.open(configPath, fsConstants.O_RDONLY | noFollow);
+  } catch {
+    return null;
+  }
+  try {
+    const fdStat = await fh.stat();
+    if (!isSafeOwnedEntry(fdStat, "file") || fdStat.size > SPILL_CONFIG_MAX_BYTES) {
+      return null;
+    }
+    const chunks = [];
+    const scratch = Buffer.allocUnsafe(4096);
+    let total = 0;
+    while (true) {
+      const { bytesRead } = await fh.read(scratch, 0, scratch.length, null);
+      if (bytesRead <= 0) break;
+      total += bytesRead;
+      if (total > SPILL_CONFIG_MAX_BYTES) return null;
+      chunks.push(Buffer.from(scratch.subarray(0, bytesRead)));
+    }
+    const parsed = JSON.parse(
+      Buffer.concat(chunks, total).toString("utf8").replace(/^\uFEFF/, ""),
+    );
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  } finally {
+    await fh.close().catch(() => {});
+  }
+}
+
+async function inspectSpillCache(env = process.env) {
+  const cacheDir = getUpdaterCacheDir(env);
+  const customCache = env.CLINE_FAST_CACHE_DIR?.trim() || "";
+  const rawEnv = env.CLINE_FAST_SPILL?.trim() || "";
+  const spillDir = path.join(cacheDir, "spills");
+  const ownedDirs = customCache
+    ? [cacheDir]
+    : [path.dirname(cacheDir), cacheDir];
+  const result = {
+    enabled: true,
+    source: "default",
+    envValue: null,
+    ...(rawEnv ? { envOverride: "CLINE_FAST_SPILL" } : {}),
+    cacheDir,
+    spillDir,
+    fileCount: 0,
+    totalBytes: 0,
+    expiredCount: 0,
+    orphanedStagingCount: 0,
+    truncatedScan: false,
+    unsafePath: false,
+  };
+
+  const cacheCheck = await verifySafeCacheDir(cacheDir, ownedDirs);
+  if (cacheCheck.unsafe) {
+    result.unsafePath = true;
+  }
+
+  if (rawEnv) {
+    result.enabled = !SPILL_DISABLED_VALUES.has(rawEnv.toLowerCase());
+    result.source = "env";
+    result.envValue = rawEnv;
+  } else if (cacheCheck.safeDir) {
+    const cfg = await readSafeCacheConfigJson(cacheCheck.safeDir);
+    const val = cfg ? parseSpillConfigValue(cfg.spill) : null;
+    if (val !== null) {
+      result.enabled = val;
+      result.source = "config";
+    }
+  }
+
+  if (cacheCheck.safeDir) {
+    try {
+      const cacheEntries = await fs.readdir(cacheCheck.safeDir);
+      for (const name of cacheEntries.slice(0, SPILL_SCAN_MAX_ENTRIES)) {
+        if (!STAGING_DIR_RE.test(name)) continue;
+        const st = await lstatSafe(path.join(cacheCheck.safeDir, name));
+        if (isSafeOwnedEntry(st, "dir")) {
+          result.orphanedStagingCount++;
+        }
+      }
+    } catch {
+      // Strictly read-only fail-open
+    }
+
+    const spillDirStat = await lstatSafe(spillDir).catch(() => null);
+    if (spillDirStat) {
+      if (!isSafeOwnedEntry(spillDirStat, "dir")) {
+        result.unsafePath = true;
+        return result;
+      }
+      try {
+        const realSpill = await fs.realpath(spillDir);
+        if (
+          toComparePath(path.dirname(realSpill)) !== toComparePath(cacheCheck.safeDir) ||
+          path.basename(realSpill) !== "spills"
+        ) {
+          result.unsafePath = true;
+          return result;
+        }
+        const entries = await fs.readdir(realSpill);
+        if (entries.length > SPILL_SCAN_MAX_ENTRIES) {
+          result.truncatedScan = true;
+        }
+        const cutoffMs = Date.now() - SPILL_TTL_MS;
+        for (const name of entries.slice(0, SPILL_SCAN_MAX_ENTRIES)) {
+          if (!SPILL_FILENAME_RE.test(name)) continue;
+          const st = await lstatSafe(path.join(realSpill, name));
+          if (st && !st.isSymbolicLink() && st.isFile()) {
+            result.fileCount++;
+            result.totalBytes += st.size;
+            if (st.mtimeMs < cutoffMs) {
+              result.expiredCount++;
+            }
+          }
+        }
+      } catch {
+        // Strictly read-only fail-open
+      }
+    }
+  }
+
+  return result;
 }
 
 async function canonicalizeExistingPath(p) {
@@ -845,6 +1085,27 @@ function checkNodeVersion() {
   }
 }
 
+function matchFlag(arg, flagName) {
+  return arg === flagName || arg.startsWith(`${flagName}=`);
+}
+
+function consumeFlagValue(args, idxRef, flagName, missingMessage = "") {
+  const arg = args[idxRef.i];
+  const isEqualsForm = arg.startsWith(`${flagName}=`);
+  const value = isEqualsForm ? arg.slice(flagName.length + 1) : args[idxRef.i + 1];
+  const errMsg = missingMessage || `Missing value after ${flagName}`;
+  if (value === undefined || (!isEqualsForm && value.startsWith("-")) || !value.trim()) {
+    throw new Error(errMsg);
+  }
+  if (CONTROL_CHAR_RE.test(value)) {
+    throw new Error(`Invalid control character in value for ${flagName}`);
+  }
+  if (!isEqualsForm) {
+    idxRef.i += 1;
+  }
+  return value;
+}
+
 function parseArgs(argv) {
   const args = argv.slice(2);
   let subcommand = "install";
@@ -859,7 +1120,11 @@ function parseArgs(argv) {
     mode: "plugin",
     modeExplicit: false,
     profile: "ollama-64k",
+    contextProfile: "ollama-64k",
+    contextProfileExplicit: false,
     profileExplicit: false,
+    toolProfile: "full",
+    toolProfileExplicit: false,
     project: null,
     tools: null,
     schemaCompat: null,
@@ -867,6 +1132,10 @@ function parseArgs(argv) {
     codeMode: null,
     autoUpdate: null,
     channel: null,
+    repoUrl: "",
+    clearRepoUrl: false,
+    spill: null,
+    reset: false,
     rules: false,
     binShim: false,
     binShimDir: "",
@@ -879,85 +1148,130 @@ function parseArgs(argv) {
     clearSkip: false,
   };
 
-  const nextVal = (flag) => {
-    const val = args[idx + 1];
-    if (val === undefined || val.startsWith("-")) {
-      throw new Error(`Missing value after ${flag}`);
-    }
-    idx += 1;
-    return val;
-  };
-
-  for (; idx < args.length; idx++) {
-    const a = args[idx];
+  const idxRef = { i: idx };
+  for (; idxRef.i < args.length; idxRef.i++) {
+    const a = args[idxRef.i];
     if (a === "-h" || a === "--help") opts.help = true;
     else if (a === "--json") opts.json = true;
     else if (a === "--yes" || a === "-y") opts.yes = true;
     else if (a === "--check") opts.check = true;
     else if (a === "--force") opts.force = true;
     else if (a === "--rules") opts.rules = true;
+    else if (a === "--reset") opts.reset = true;
     else if (a === "--bin-shim") opts.binShim = true;
-    else if (a === "--bin-shim-dir" || a.startsWith("--bin-shim-dir=")) {
-      const val = a.startsWith("--bin-shim-dir=")
-        ? a.slice("--bin-shim-dir=".length)
-        : nextVal("--bin-shim-dir");
-      if (!val || !val.trim()) {
-        throw new Error("Missing directory path after --bin-shim-dir");
-      }
+    else if (matchFlag(a, "--bin-shim-dir")) {
+      const val = consumeFlagValue(
+        args,
+        idxRef,
+        "--bin-shim-dir",
+        "Missing directory path after --bin-shim-dir",
+      );
       opts.binShimDir = path.resolve(expandHomePrefix(val));
       opts.binShim = true;
     } else if (a === "--clear-skip") opts.clearSkip = true;
-    else if (a === "--mode" || a.startsWith("--mode=")) {
-      const val = (a.startsWith("--mode=") ? a.slice(7) : nextVal("--mode")).toLowerCase();
+    else if (matchFlag(a, "--mode")) {
+      const val = consumeFlagValue(args, idxRef, "--mode").trim().toLowerCase();
       if (!["plugin", "mcp", "both", "all"].includes(val)) {
         throw new Error(`Invalid --mode '${val}' (expected: plugin | mcp | both).`);
       }
       opts.mode = val;
       opts.modeExplicit = true;
-    } else if (a === "--profile" || a.startsWith("--profile=")) {
-      const val = (a.startsWith("--profile=") ? a.slice(10) : nextVal("--profile")).toLowerCase();
-      if (!["ollama-64k", "ollama-96k", "standard"].includes(val)) {
-        throw new Error(`Invalid --profile '${val}' (expected: ollama-64k | ollama-96k | standard).`);
+    } else if (matchFlag(a, "--context-profile")) {
+      const val = consumeFlagValue(
+        args,
+        idxRef,
+        "--context-profile",
+        `Invalid --context-profile (expected: ${CONTEXT_PROFILES.join(" | ")})`,
+      ).trim().toLowerCase();
+      if (!CONTEXT_PROFILES.includes(val)) {
+        throw new Error(
+          `Invalid --context-profile '${val}' (expected: ${CONTEXT_PROFILES.join(" | ")}).`,
+        );
       }
+      opts.contextProfile = val;
       opts.profile = val;
+      opts.contextProfileExplicit = true;
       opts.profileExplicit = true;
-    } else if (a === "--project" || a.startsWith("--project=")) {
-      opts.project = a.startsWith("--project=") ? a.slice(10) : nextVal("--project");
-    } else if (a === "--tools" || a.startsWith("--tools=")) {
-      opts.tools = a.startsWith("--tools=") ? a.slice(8) : nextVal("--tools");
-    } else if (a === "--schema-compat" || a.startsWith("--schema-compat=")) {
-      const val = (a.startsWith("--schema-compat=")
-        ? a.slice(16)
-        : nextVal("--schema-compat")).toLowerCase();
+    } else if (matchFlag(a, "--profile")) {
+      const val = consumeFlagValue(
+        args,
+        idxRef,
+        "--profile",
+        "Invalid --profile (expected: full | readonly | minimal)",
+      ).trim().toLowerCase();
+      if (Object.prototype.hasOwnProperty.call(TOOL_PROFILES, val)) {
+        opts.toolProfile = val;
+        opts.toolProfileExplicit = true;
+      } else if (CONTEXT_PROFILES.includes(val)) {
+        // Legacy backward compatibility for prior --profile ollama-64k|ollama-96k|standard
+        opts.contextProfile = val;
+        opts.profile = val;
+        opts.contextProfileExplicit = true;
+        opts.profileExplicit = true;
+      } else {
+        throw new Error(
+          `Invalid --profile '${val}' (expected: full | readonly | minimal; use --context-profile for ollama-64k | ollama-96k | standard).`,
+        );
+      }
+    } else if (matchFlag(a, "--project")) {
+      opts.project = consumeFlagValue(args, idxRef, "--project");
+    } else if (matchFlag(a, "--tools")) {
+      opts.tools = consumeFlagValue(args, idxRef, "--tools");
+    } else if (matchFlag(a, "--schema-compat")) {
+      const val = consumeFlagValue(args, idxRef, "--schema-compat").trim().toLowerCase();
       if (!["standard", "minimal"].includes(val)) {
         throw new Error(`Invalid --schema-compat '${val}' (expected: standard | minimal).`);
       }
       opts.schemaCompat = val;
-    } else if (a === "--max-bytes" || a.startsWith("--max-bytes=")) {
-      const raw = a.startsWith("--max-bytes=") ? a.slice(12) : nextVal("--max-bytes");
+    } else if (matchFlag(a, "--max-bytes")) {
+      const raw = consumeFlagValue(args, idxRef, "--max-bytes");
       const n = Number(raw);
       if (!Number.isFinite(n) || n < 1000 || n > 32000) {
         throw new Error(`Invalid --max-bytes '${raw}' (expected 1000..32000).`);
       }
       opts.maxBytes = Math.trunc(n);
-    } else if (a === "--auto-update" || a.startsWith("--auto-update=")) {
-      const val = (a.startsWith("--auto-update=")
-        ? a.slice(14)
-        : nextVal("--auto-update")).toLowerCase();
+    } else if (matchFlag(a, "--auto-update")) {
+      const val = consumeFlagValue(args, idxRef, "--auto-update").trim().toLowerCase();
       if (!["auto", "notify", "off"].includes(val)) {
         throw new Error(`Invalid --auto-update '${val}' (expected: auto | notify | off).`);
       }
       opts.autoUpdate = val;
-    } else if (a === "--channel" || a.startsWith("--channel=")) {
-      const val = (a.startsWith("--channel=") ? a.slice(10) : nextVal("--channel")).toLowerCase();
+    } else if (matchFlag(a, "--channel")) {
+      const val = consumeFlagValue(args, idxRef, "--channel").trim().toLowerCase();
       if (!["release", "main"].includes(val)) {
         throw new Error(`Invalid --channel '${val}' (expected: release | main).`);
       }
       opts.channel = val;
-    } else if (a === "--skip-version" || a.startsWith("--skip-version=")) {
-      opts.skipVersion = a.startsWith("--skip-version=")
-        ? a.slice(15)
-        : nextVal("--skip-version");
+    } else if (matchFlag(a, "--repo")) {
+      const val = consumeFlagValue(args, idxRef, "--repo", "Missing repository URL after --repo").trim();
+      if (REPO_RESET_TOKENS.has(val.toLowerCase())) {
+        opts.repoUrl = "";
+        opts.clearRepoUrl = true;
+      } else {
+        if (!isValidRepoUrlFormat(val)) {
+          throw new Error(
+            `Invalid repository URL after --repo: ${val} (expected https://..., ssh://..., git@host:..., file://..., or local path)`,
+          );
+        }
+        opts.repoUrl = val;
+        opts.clearRepoUrl = false;
+      }
+    } else if (matchFlag(a, "--spill")) {
+      const val = consumeFlagValue(
+        args,
+        idxRef,
+        "--spill",
+        "Missing value after --spill (expected: on | off | true | false | 1 | 0)",
+      );
+      const parsedSpill = parseSpillFlagValue(val);
+      if (parsedSpill === null) {
+        throw new Error(
+          `Invalid value after --spill '${val}' (expected: on | off | true | false | 1 | 0)`,
+        );
+      }
+      opts.spill = parsedSpill;
+    } else if (matchFlag(a, "--skip-version")) {
+      opts.skipVersion = consumeFlagValue(args, idxRef, "--skip-version");
     } else if (a === "--code-mode") {
       opts.codeMode = true;
     } else if (a === "--no-code-mode") {
@@ -971,6 +1285,28 @@ function parseArgs(argv) {
     opts.subcommand = "install";
     opts.mode = "mcp";
     opts.modeExplicit = true;
+  }
+  if (opts.toolProfileExplicit && opts.tools !== null) {
+    throw new Error("Cannot combine --profile and --tools.");
+  }
+  if (opts.reset && opts.subcommand !== "config") {
+    throw new Error("--reset is only supported with the 'config' command.");
+  }
+  if (
+    opts.reset &&
+    (opts.contextProfileExplicit ||
+      opts.toolProfileExplicit ||
+      opts.maxBytes !== null ||
+      opts.schemaCompat !== null ||
+      opts.codeMode !== null ||
+      opts.tools !== null ||
+      opts.autoUpdate !== null ||
+      opts.channel !== null ||
+      Boolean(opts.repoUrl) ||
+      opts.clearRepoUrl ||
+      opts.spill !== null)
+  ) {
+    throw new Error("--reset cannot be combined with config modification flags.");
   }
   if (
     (opts.binShim || opts.binShimDir) &&
@@ -992,29 +1328,33 @@ function printHelp() {
       "  node scripts/install.mjs <command> [options]",
       "",
       "Commands:",
-      "  install      Install cline-fast (default: native ClineCore plugin + ollama-64k profile)",
+      "  install      Install cline-fast (default: native ClineCore plugin + ollama-64k context profile)",
       "  uninstall    Remove cline-fast plugin and/or MCP config entry",
-      "  config       Inspect or update cline-fast profile/updater settings",
+      "  config       Inspect or update cline-fast profile/updater/spill settings",
       "  mcp-config   Print MCP config JSON snippet (and optional rules) for manual setup",
       "  doctor       Run diagnostics & live smoke checks on plugin and MCP server",
       "  status       Alias for doctor",
       "  update       Check for or apply updates from GitHub",
       "",
       "Options:",
-      "  --mode <plugin|mcp|both>        Integration mode (default: plugin)",
-      "  --profile <ollama-64k|ollama-96k|standard> Preset profile (default: ollama-64k)",
-      "  --project <dir>                 Install into <dir>/.cline/plugins/cline-fast",
-      "  --tools <list|all>              Comma-separated tool subset or 'all'",
-      "  --schema-compat <standard|min>  JSON Schema profile",
-      "  --max-bytes <N>                 Max inline output bytes (1000..32000)",
-      "  --code-mode | --no-code-mode    Enable or disable Local Code Mode (run_script tool)",
-      "  --auto-update <auto|notify|off> Background updater mode",
-      "  --channel <release|main>        Update channel",
-      "  --rules                         Include routing rules with mcp-config",
-      "  --bin-shim                      Install 'cline-fast' and 'cline-fast-mcp' shims on PATH",
-      "  --bin-shim-dir <dir>            Directory for CLI shims (implies --bin-shim)",
-      "  --json                          Output JSON where supported",
-      "  -h, --help                      Show help",
+      "  --mode <plugin|mcp|both>             Integration mode (default: plugin)",
+      "  --context-profile <64k|96k|std>      Budget/context preset (ollama-64k | ollama-96k | standard)",
+      "  --profile <full|readonly|minimal>    Tool preset profile (default: full)",
+      "  --project <dir>                      Install into <dir>/.cline/plugins/cline-fast",
+      "  --tools <list|all>                   Comma-separated tool subset or 'all'",
+      "  --schema-compat <standard|min>       JSON Schema profile",
+      "  --max-bytes <N>                      Max inline output bytes (1000..32000)",
+      "  --code-mode | --no-code-mode         Enable or disable Local Code Mode (run_script tool)",
+      "  --auto-update <auto|notify|off>      Background updater mode",
+      "  --channel <release|main>             Update channel",
+      "  --repo <url|default>                 Override git repo URL ('default'/'none'/'clear'/'reset' resets)",
+      "  --spill <on|off>                     Save >inline-limit tool outputs to private spill cache (default on)",
+      "  --reset                              (config) Clear persisted preferences in cline-fast.json & config.json",
+      "  --rules                              Include routing rules with mcp-config",
+      "  --bin-shim                           Install 'cline-fast' and 'cline-fast-mcp' shims on PATH",
+      "  --bin-shim-dir <dir>                 Directory for CLI shims (implies --bin-shim)",
+      "  --json                               Output JSON where supported",
+      "  -h, --help                           Show help",
       "",
     ].join("\n"),
   );
@@ -1073,17 +1413,25 @@ function updateUserProfileConfig(opts, env = process.env) {
   const hasExisting = Boolean(existing && typeof existing === "object" && !Array.isArray(existing));
   const next = hasExisting ? { ...existing } : {};
 
-  if (!hasExisting || opts.profileExplicit) {
-    next.profile = opts.profile;
-    if (opts.profile === "ollama-64k") {
+  const targetContextProfile = opts.contextProfile || opts.profile || "ollama-64k";
+  if (!hasExisting || opts.contextProfileExplicit || opts.profileExplicit) {
+    next.contextProfile = targetContextProfile;
+    next.profile = targetContextProfile;
+    if (targetContextProfile === "ollama-64k") {
       if (opts.maxBytes === null) next.maxBytes = 8000;
       if (opts.schemaCompat === null) next.schemaCompat = "minimal";
-    } else if (opts.profile === "ollama-96k") {
+    } else if (targetContextProfile === "ollama-96k") {
       if (opts.maxBytes === null) next.maxBytes = 12000;
       if (opts.schemaCompat === null) next.schemaCompat = "minimal";
     } else {
       if (opts.maxBytes === null) next.maxBytes = 16000;
       if (opts.schemaCompat === null) next.schemaCompat = "standard";
+    }
+  }
+  if (!hasExisting || opts.toolProfileExplicit) {
+    next.toolProfile = opts.toolProfile || "full";
+    if (opts.toolProfileExplicit && opts.tools === null) {
+      delete next.tools;
     }
   }
   if (opts.maxBytes !== null) next.maxBytes = opts.maxBytes;
@@ -1102,9 +1450,12 @@ function updateUserProfileConfig(opts, env = process.env) {
 }
 
 function buildMcpServerEntry(serverEntryPath, opts) {
-  const args = [serverEntryPath, "--profile", opts.profile];
+  const ctxProfile = opts.contextProfile || opts.profile || "ollama-64k";
+  const args = [serverEntryPath, "--context-profile", ctxProfile];
   if (opts.tools && opts.tools !== "all") {
     args.push("--tools", opts.tools);
+  } else if (opts.toolProfile && opts.toolProfile !== "full") {
+    args.push("--profile", opts.toolProfile);
   }
   if (opts.schemaCompat) {
     args.push("--schema-compat", opts.schemaCompat);
@@ -1189,16 +1540,25 @@ async function verifyPluginInProcess(pluginRoot) {
       throw new Error(`Unexpected quick_outline smoke output: ${JSON.stringify(out)}`);
     }
   } else {
+    const searchTool = tools.find((t) => t.name === "batch_search");
     const scriptTool = tools.find((t) => t.name === "run_script");
-    if (!scriptTool) {
-      throw new Error("Neither quick_outline nor run_script was registered during setup().");
-    }
-    const out = await scriptTool.execute({
-      code: 'return await fast.listFiles("package.json");',
-      cwd: SOURCE_ROOT,
-    });
-    if (typeof out !== "string" || !out.includes("package.json")) {
-      throw new Error(`Unexpected run_script smoke output: ${JSON.stringify(out)}`);
+    if (searchTool) {
+      const out = await searchTool.execute({
+        queries: [{ type: "glob", pattern: "package.json" }],
+      });
+      if (typeof out !== "string" || !out.includes("package.json")) {
+        throw new Error(`Unexpected batch_search smoke output: ${JSON.stringify(out)}`);
+      }
+    } else if (scriptTool) {
+      const out = await scriptTool.execute({
+        code: 'return await fast.listFiles("package.json");',
+        cwd: SOURCE_ROOT,
+      });
+      if (typeof out !== "string" || !out.includes("package.json")) {
+        throw new Error(`Unexpected run_script smoke output: ${JSON.stringify(out)}`);
+      }
+    } else {
+      throw new Error("No testable tool was registered during setup().");
     }
   }
   return {
@@ -1242,13 +1602,21 @@ async function verifyMcpServerLive(pluginRoot, env = process.env) {
             callSent = true;
             const callParams = listedTools.includes("quick_outline")
               ? { name: "quick_outline", arguments: { cwd: SOURCE_ROOT, paths: ["package.json"] } }
-              : {
-                  name: "run_script",
-                  arguments: {
-                    cwd: SOURCE_ROOT,
-                    code: 'return await fast.listFiles("package.json");',
-                  },
-                };
+              : listedTools.includes("batch_search")
+                ? {
+                    name: "batch_search",
+                    arguments: {
+                      cwd: SOURCE_ROOT,
+                      queries: [{ type: "glob", pattern: "package.json" }],
+                    },
+                  }
+                : {
+                    name: "run_script",
+                    arguments: {
+                      cwd: SOURCE_ROOT,
+                      code: 'return await fast.listFiles("package.json");',
+                    },
+                  };
             child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: callParams })}\n`);
             child.stdin.end();
           } else if (msg.id === 3) {
@@ -1284,7 +1652,7 @@ async function verifyMcpServerLive(pluginRoot, env = process.env) {
         params: {
           protocolVersion: "2024-11-05",
           capabilities: {},
-          clientInfo: { name: "cline-fast-doctor", version: "0.3.0" },
+          clientInfo: { name: "cline-fast-doctor", version: "0.3.5" },
         },
       },
       { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
@@ -1313,7 +1681,8 @@ async function runInstall(opts) {
   checkNodeVersion();
   const targetDir = getGlobalPluginDir(opts.project);
   const { cfgPath, config } = updateUserProfileConfig(opts);
-  const effectiveProfile = config.profile || opts.profile;
+  const effectiveProfile = config.contextProfile || config.profile || opts.contextProfile;
+  const effectiveToolProfile = config.toolProfile || opts.toolProfile || "full";
 
   const installPlugin = opts.mode === "plugin" || opts.mode === "both";
   const installMcp = opts.mode === "mcp" || opts.mode === "both";
@@ -1335,7 +1704,9 @@ async function runInstall(opts) {
     const serverPath = path.join(targetDir, "dist", "mcp-server.mjs");
     mcpSettingsPath = upsertMcpSettings(serverPath, {
       ...opts,
+      contextProfile: effectiveProfile,
       profile: effectiveProfile,
+      toolProfile: effectiveToolProfile,
     });
     const srcRules = path.join(targetDir, "rules", "cline-fast.md");
     rulesPath = getGlobalRulesPath();
@@ -1343,6 +1714,14 @@ async function runInstall(opts) {
     await fs.copyFile(srcRules, rulesPath);
   }
 
+  if (opts.spill !== null || opts.repoUrl || opts.clearRepoUrl) {
+    const updaterCfgPath = path.join(getUpdaterCacheDir(), "config.json");
+    const updaterCfg = readJsonSafe(updaterCfgPath) || {};
+    if (opts.spill !== null) updaterCfg.spill = opts.spill;
+    if (opts.repoUrl) updaterCfg.repoUrl = opts.repoUrl;
+    if (opts.clearRepoUrl) delete updaterCfg.repoUrl;
+    writeJsonAtomicallySync(updaterCfgPath, updaterCfg);
+  }
   const pluginSmoke = await verifyPluginInProcess(targetDir);
   const mcpSmoke = await verifyMcpServerLive(targetDir);
 
@@ -1387,6 +1766,8 @@ async function runInstall(opts) {
           ok: true,
           mode: opts.mode,
           profile: effectiveProfile,
+          contextProfile: effectiveProfile,
+          toolProfile: effectiveToolProfile,
           configPath: cfgPath,
           installedPluginPath,
           pluginInstallMethod,
@@ -1405,7 +1786,9 @@ async function runInstall(opts) {
     return;
   }
 
-  console.log(`Installed cline-fast (${opts.mode} mode, profile: ${effectiveProfile})`);
+  console.log(
+    `Installed cline-fast (${opts.mode} mode, contextProfile: ${effectiveProfile}, toolProfile: ${effectiveToolProfile})`,
+  );
   console.log(`- Config: ${cfgPath}`);
   console.log(`- Runtime files: ${installedPluginPath}`);
   if (installPlugin) {
@@ -1510,38 +1893,89 @@ async function runUninstall(opts) {
 }
 
 async function runConfig(opts) {
-  const hasProfileChange =
-    opts.profileExplicit ||
-    opts.maxBytes !== null ||
-    opts.schemaCompat !== null ||
-    opts.codeMode !== null ||
-    opts.tools !== null;
-  const hasUpdaterChange = opts.autoUpdate !== null || opts.channel !== null;
-
-  let cfgResult = null;
-  if (hasProfileChange) {
-    cfgResult = updateUserProfileConfig(opts);
-  }
-
+  const cfgPath = getClineFastConfigPath();
   const updaterCfgPath = path.join(getUpdaterCacheDir(), "config.json");
   let updaterCfg = readJsonSafe(updaterCfgPath) || {};
-  if (hasUpdaterChange) {
-    if (opts.autoUpdate !== null) updaterCfg.autoUpdate = opts.autoUpdate;
-    if (opts.channel !== null) updaterCfg.channel = opts.channel;
-    writeJsonAtomicallySync(updaterCfgPath, updaterCfg);
+  let currentProfileCfg;
+
+  if (opts.reset) {
+    const existingProfile = readJsonSafe(cfgPath);
+    const nextProfile =
+      existingProfile && typeof existingProfile === "object" && !Array.isArray(existingProfile)
+        ? { ...existingProfile }
+        : {};
+    for (const k of PROFILE_CONFIG_PREFERENCE_KEYS) {
+      delete nextProfile[k];
+    }
+    writeJsonAtomicallySync(cfgPath, nextProfile);
+    currentProfileCfg = nextProfile;
+
+    const nextUpdater =
+      updaterCfg && typeof updaterCfg === "object" && !Array.isArray(updaterCfg)
+        ? { ...updaterCfg }
+        : {};
+    for (const k of UPDATER_CONFIG_PREFERENCE_KEYS) {
+      delete nextUpdater[k];
+    }
+    writeJsonAtomicallySync(updaterCfgPath, nextUpdater);
+    updaterCfg = nextUpdater;
+  } else {
+    const hasProfileChange =
+      opts.contextProfileExplicit ||
+      opts.profileExplicit ||
+      opts.toolProfileExplicit ||
+      opts.maxBytes !== null ||
+      opts.schemaCompat !== null ||
+      opts.codeMode !== null ||
+      opts.tools !== null;
+    const hasUpdaterChange =
+      opts.autoUpdate !== null ||
+      opts.channel !== null ||
+      Boolean(opts.repoUrl) ||
+      opts.clearRepoUrl ||
+      opts.spill !== null;
+
+    let cfgResult = null;
+    if (hasProfileChange) {
+      cfgResult = updateUserProfileConfig(opts);
+    }
+
+    if (hasUpdaterChange) {
+      if (opts.autoUpdate !== null) updaterCfg.autoUpdate = opts.autoUpdate;
+      if (opts.channel !== null) updaterCfg.channel = opts.channel;
+      if (opts.repoUrl) updaterCfg.repoUrl = opts.repoUrl;
+      if (opts.clearRepoUrl) delete updaterCfg.repoUrl;
+      if (opts.spill !== null) updaterCfg.spill = opts.spill;
+      writeJsonAtomicallySync(updaterCfgPath, updaterCfg);
+    }
+
+    currentProfileCfg =
+      cfgResult?.config ?? (readJsonSafe(cfgPath) || { contextProfile: "ollama-64k", toolProfile: "full" });
   }
 
-  const currentProfileCfg =
-    cfgResult?.config ?? (readJsonSafe(getClineFastConfigPath()) || { profile: "ollama-64k" });
+  const effectiveRepoUrl =
+    process.env.CLINE_FAST_REPO?.trim() || updaterCfg.repoUrl || DEFAULT_REPO_URL;
+  const rawEnvSpill = process.env.CLINE_FAST_SPILL?.trim() || "";
+  const effectiveSpill = rawEnvSpill
+    ? !SPILL_DISABLED_VALUES.has(rawEnvSpill.toLowerCase())
+    : (parseSpillConfigValue(updaterCfg.spill) ?? true);
 
   if (opts.json) {
     process.stdout.write(
       `${JSON.stringify(
         {
-          configPath: getClineFastConfigPath(),
+          configPath: cfgPath,
           profileConfig: currentProfileCfg,
           updaterConfigPath: updaterCfgPath,
           updaterConfig: updaterCfg,
+          effective: {
+            contextProfile:
+              currentProfileCfg.contextProfile || currentProfileCfg.profile || "ollama-64k",
+            toolProfile: currentProfileCfg.toolProfile || "full",
+            repoUrl: effectiveRepoUrl,
+            spill: effectiveSpill,
+          },
+          ...(opts.reset ? { reset: true } : {}),
         },
         null,
         2,
@@ -1550,10 +1984,16 @@ async function runConfig(opts) {
     return;
   }
 
-  console.log(`Profile config (${getClineFastConfigPath()}):`);
+  console.log(`Profile config (${cfgPath}):`);
   console.log(JSON.stringify(currentProfileCfg, null, 2));
   console.log(`Updater config (${updaterCfgPath}):`);
   console.log(JSON.stringify(updaterCfg, null, 2));
+  console.log(
+    `Effective settings: repoUrl=${effectiveRepoUrl}, spill=${effectiveSpill ? "on" : "off"}`,
+  );
+  if (opts.reset) {
+    console.log("Reset persisted preferences in cline-fast.json and config.json.");
+  }
 }
 
 function runMcpConfig(opts) {
@@ -1637,6 +2077,7 @@ async function runDoctor(opts) {
   const mcpSettings = readJsonSafe(getMcpSettingsPath());
   const hasMcpEntry = Boolean(mcpSettings?.mcpServers?.[PLUGIN_NAME]);
   const profileCfg = readJsonSafe(getClineFastConfigPath());
+  const spillCache = await inspectSpillCache();
   const binShims =
     opts.project && !opts.binShimDir
       ? []
@@ -1657,10 +2098,11 @@ async function runDoctor(opts) {
     installedAtTarget: fsSync.existsSync(path.join(targetDir, "package.json")),
     pluginCheck,
     mcpCheck,
+    spillCache,
     binShims,
     clineDiscovery: { plugin: clinePlugin, mcp: clineMcp },
     mcpSettingsHasEntry: hasMcpEntry,
-    profileConfig: profileCfg ?? { profile: "ollama-64k (default)" },
+    profileConfig: profileCfg ?? { contextProfile: "ollama-64k (default)", toolProfile: "full (default)" },
   };
 
   if (opts.json) {
@@ -1684,6 +2126,33 @@ async function runDoctor(opts) {
       console.log("- Cline plugin discovery: not registered in cline config");
     }
     console.log(`- cline_mcp_settings.json entry: ${hasMcpEntry ? "present" : "absent"}`);
+    const sc = report.spillCache;
+    if (sc) {
+      const spillParts = [];
+      if (sc.source === "config" && !sc.enabled) {
+        spillParts.push("config.json");
+      }
+      const countLabel = sc.truncatedScan ? `${sc.fileCount}+` : `${sc.fileCount}`;
+      const fileWord = sc.fileCount === 1 ? "file" : "files";
+      if (sc.fileCount > 0) {
+        spillParts.push(`${countLabel} ${fileWord}, ${formatByteSize(sc.totalBytes)}`);
+      } else {
+        spillParts.push("0 files");
+      }
+      if (sc.expiredCount > 0) {
+        spillParts.push(`${sc.expiredCount} expired >24h`);
+      }
+      if (sc.orphanedStagingCount > 0) {
+        spillParts.push(`${sc.orphanedStagingCount} orphaned staging dir(s)`);
+      }
+      if (sc.unsafePath) {
+        spillParts.push("unsafe/symlink cache path skipped");
+      }
+      const spillEnvTag = sc.source === "env" ? " [env: CLINE_FAST_SPILL]" : "";
+      console.log(
+        `- Spill cache: ${sc.enabled ? "on" : "off"} (${spillParts.join("; ")})${spillEnvTag}`,
+      );
+    }
     for (const shimDirReport of binShims) {
       if (shimDirReport.status === "none") {
         const foreignNote =
@@ -1735,6 +2204,8 @@ async function runUpdate(opts) {
   if (opts.force) args.push("--force");
   if (opts.json) args.push("--json");
   if (opts.channel) args.push("--channel", opts.channel);
+  if (opts.repoUrl) args.push("--repo", opts.repoUrl);
+  else if (opts.clearRepoUrl) args.push("--repo", DEFAULT_REPO_URL);
   if (opts.skipVersion) args.push("--skip-version", opts.skipVersion);
   if (opts.clearSkip) args.push("--clear-skip");
 

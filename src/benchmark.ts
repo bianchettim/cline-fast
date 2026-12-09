@@ -1,3 +1,4 @@
+import { promises as fs } from "node:fs";
 import path from "node:path";
 import {
   analyzeClineSessions,
@@ -6,6 +7,12 @@ import {
   formatCompareReport,
   formatMetricsReport,
 } from "./benchmark-core.js";
+import {
+  MAX_DAYS_VALUE,
+  hasUnsafeControlChars,
+  parsePositiveInt,
+  parseTimeFilter,
+} from "./utils/benchmark-cli-helpers.js";
 import { getClineDataDir } from "./utils/profile.js";
 
 function printHelp(): void {
@@ -14,20 +21,77 @@ function printHelp(): void {
       "cline-fast offline session benchmark CLI",
       "",
       "Usage:",
-      "  node dist/benchmark.mjs analyze --local [--recent N] [--since ISO] [--until ISO] [--model substr] [--split-usage] [--split-code-mode] [--json]",
-      "  node dist/benchmark.mjs analyze <sessionPath...> [--split-usage] [--split-code-mode] [--json]",
+      "  node dist/benchmark.mjs analyze --local [--recent <N>] [--since <TIME>] [--until <TIME>] [--days <N>] [--model <substr>] [--data-dir <dir>] [--split-usage] [--split-code-mode] [--json]",
+      "  node dist/benchmark.mjs analyze <sessionPath...> [--recent <N>] [--since <TIME>] [--until <TIME>] [--days <N>] [--model <substr>] [--split-usage] [--split-code-mode] [--json]",
       "  node dist/benchmark.mjs compare --before <path> --after <path> [--json]",
+      "",
+      "Time filters:",
+      "  --since / --until  ISO-8601 date/timestamp (e.g. 2026-11-19) or relative window (7d, 24h, 30m, 2w, today, yesterday, now)",
+      `  --days <N>         Analyze sessions from the last N days (1..${MAX_DAYS_VALUE}; cannot combine with --since)`,
       "",
     ].join("\n"),
   );
 }
 
-function takeFlag(args: string[], idx: number, flag: string): string {
-  const val = args[idx + 1];
-  if (!val || val.startsWith("-")) {
-    throw new Error(`Missing value after ${flag}`);
+async function assertPathsExist(paths: string[]): Promise<void> {
+  for (const p of paths) {
+    try {
+      await fs.stat(path.resolve(p));
+    } catch (err) {
+      const code =
+        err && typeof err === "object" && "code" in err && typeof err.code === "string"
+          ? err.code
+          : "";
+      if (code === "EACCES" || code === "EPERM") {
+        throw new Error(
+          `permission denied (${code}) accessing path: ${p} — check agent/OS sandbox read access to the Cline sessions directory or run outside sandbox`,
+        );
+      }
+      throw new Error(`path does not exist: ${p}`);
+    }
   }
-  return val;
+}
+
+function parseTimeOption(
+  flagName: "--since" | "--until",
+  raw: string | undefined,
+  fromEquals: boolean,
+  endOfDayIfDateOnly: boolean,
+  nowMs: number,
+): number {
+  if (raw === undefined || (!fromEquals && raw.startsWith("--"))) {
+    throw new Error(
+      `${flagName} requires a value (ISO-8601 date/timestamp or relative window like 7d, 24h, today, yesterday)`,
+    );
+  }
+  const parsed = parseTimeFilter(raw, { endOfDayIfDateOnly, nowMs });
+  if (parsed === null) {
+    throw new Error(
+      `${flagName} must be a valid ISO-8601 date/timestamp or relative window (e.g. 2026-11-19, 7d, 24h, 30m, 2w, today, yesterday, now)`,
+    );
+  }
+  return parsed;
+}
+
+function takeValueFlag(
+  args: string[],
+  index: number,
+  flagName: string,
+): { value: string; nextIndex: number; fromEquals: boolean } {
+  const token = args[index]!;
+  const prefix = `${flagName}=`;
+  if (token.startsWith(prefix)) {
+    return {
+      value: token.slice(prefix.length),
+      nextIndex: index,
+      fromEquals: true,
+    };
+  }
+  const next = args[index + 1];
+  if (next === undefined || next.startsWith("--")) {
+    throw new Error(`Missing value after ${flagName}`);
+  }
+  return { value: next, nextIndex: index + 1, fromEquals: false };
 }
 
 async function main(): Promise<void> {
@@ -42,6 +106,9 @@ async function main(): Promise<void> {
   let recent: number | undefined;
   let sinceMs: number | undefined;
   let untilMs: number | undefined;
+  let days: number | undefined;
+  let hasSince = false;
+  let hasDays = false;
   let modelFilter: string | undefined;
   let splitUsage = false;
   let splitCodeMode = false;
@@ -50,34 +117,69 @@ async function main(): Promise<void> {
   let afterPath: string | undefined;
   let dataDir: string | undefined;
   const positionals: string[] = [];
+  const nowMs = Date.now();
 
   for (let i = 1; i < args.length; i++) {
     const a = args[i]!;
-    if (a === "--local") local = true;
-    else if (a === "--split-usage") splitUsage = true;
-    else if (a === "--split-code-mode") splitCodeMode = true;
-    else if (a === "--json") json = true;
-    else if (a === "--recent") {
-      recent = Number.parseInt(takeFlag(args, i, a), 10);
-      i++;
-    } else if (a === "--since") {
-      sinceMs = Date.parse(takeFlag(args, i, a));
-      i++;
-    } else if (a === "--until") {
-      untilMs = Date.parse(takeFlag(args, i, a));
-      i++;
-    } else if (a === "--model") {
-      modelFilter = takeFlag(args, i, a);
-      i++;
-    } else if (a === "--before") {
-      beforePath = takeFlag(args, i, a);
-      i++;
-    } else if (a === "--after") {
-      afterPath = takeFlag(args, i, a);
-      i++;
-    } else if (a === "--data-dir") {
-      dataDir = takeFlag(args, i, a);
-      i++;
+    if (a === "--local") {
+      local = true;
+    } else if (a === "--split-usage") {
+      splitUsage = true;
+    } else if (a === "--split-code-mode") {
+      splitCodeMode = true;
+    } else if (a === "--json") {
+      json = true;
+    } else if (a === "--recent" || a.startsWith("--recent=")) {
+      const taken = takeValueFlag(args, i, "--recent");
+      const parsed = parsePositiveInt(taken.value);
+      if (parsed === null) {
+        throw new Error("--recent must be a positive integer");
+      }
+      recent = parsed;
+      i = taken.nextIndex;
+    } else if (a === "--since" || a.startsWith("--since=")) {
+      const fromEquals = a.startsWith("--since=");
+      const nextIdx = fromEquals ? i : i + 1;
+      const raw = fromEquals ? a.slice("--since=".length) : args[nextIdx];
+      sinceMs = parseTimeOption("--since", raw, fromEquals, false, nowMs);
+      hasSince = true;
+      i = nextIdx;
+    } else if (a === "--until" || a.startsWith("--until=")) {
+      const fromEquals = a.startsWith("--until=");
+      const nextIdx = fromEquals ? i : i + 1;
+      const raw = fromEquals ? a.slice("--until=".length) : args[nextIdx];
+      untilMs = parseTimeOption("--until", raw, fromEquals, true, nowMs);
+      i = nextIdx;
+    } else if (a === "--days" || a.startsWith("--days=")) {
+      const fromEquals = a.startsWith("--days=");
+      const nextIdx = fromEquals ? i : i + 1;
+      const raw = fromEquals ? a.slice("--days=".length) : args[nextIdx];
+      const parsed = raw !== undefined ? parsePositiveInt(raw, MAX_DAYS_VALUE) : null;
+      if (parsed === null) {
+        throw new Error(`--days must be a positive integer between 1 and ${MAX_DAYS_VALUE}`);
+      }
+      days = parsed;
+      hasDays = true;
+      i = nextIdx;
+    } else if (a === "--model" || a.startsWith("--model=")) {
+      const taken = takeValueFlag(args, i, "--model");
+      modelFilter = taken.value;
+      i = taken.nextIndex;
+    } else if (a === "--before" || a.startsWith("--before=")) {
+      const taken = takeValueFlag(args, i, "--before");
+      beforePath = taken.value;
+      i = taken.nextIndex;
+    } else if (a === "--after" || a.startsWith("--after=")) {
+      const taken = takeValueFlag(args, i, "--after");
+      afterPath = taken.value;
+      i = taken.nextIndex;
+    } else if (a === "--data-dir" || a.startsWith("--data-dir=")) {
+      const taken = takeValueFlag(args, i, "--data-dir");
+      if (hasUnsafeControlChars(taken.value)) {
+        throw new Error("--data-dir contains invalid control characters");
+      }
+      dataDir = taken.value;
+      i = taken.nextIndex;
     } else if (a === "-h" || a === "--help") {
       printHelp();
       return;
@@ -88,24 +190,44 @@ async function main(): Promise<void> {
     }
   }
 
+  if (hasDays && hasSince) {
+    throw new Error("--days cannot be combined with --since");
+  }
+  const effectiveSinceMs = days !== undefined ? nowMs - days * 86_400_000 : sinceMs;
+  if (
+    effectiveSinceMs !== undefined &&
+    untilMs !== undefined &&
+    effectiveSinceMs > untilMs
+  ) {
+    throw new Error(
+      hasDays
+        ? "--days window starts after --until"
+        : "--since must be earlier than or equal to --until",
+    );
+  }
+
   const effectiveEnv = dataDir ? { ...process.env, CLINE_DATA_DIR: dataDir } : process.env;
   const hooksLogPath = path.join(getClineDataDir(effectiveEnv), "logs", "hooks.jsonl");
 
   if (cmd === "analyze") {
+    if (!local && positionals.length === 0) {
+      throw new Error("Pass --local or one or more session directories/message files.");
+    }
+    if (!local) {
+      await assertPathsExist(positionals);
+    }
     const targets = local
       ? await discoverClineSessions(undefined, effectiveEnv)
       : positionals;
     if (targets.length === 0) {
       throw new Error(
-        local
-          ? `No Cline sessions found under ${path.join(getClineDataDir(effectiveEnv), "sessions")}`
-          : "Pass --local or one or more session directories/message files.",
+        `No Cline sessions found under ${path.join(getClineDataDir(effectiveEnv), "sessions")}`,
       );
     }
     const res = await analyzeClineSessions(targets, {
       recent,
-      sinceMs: Number.isFinite(sinceMs) ? sinceMs : undefined,
-      untilMs: Number.isFinite(untilMs) ? untilMs : undefined,
+      sinceMs: effectiveSinceMs,
+      untilMs,
       modelFilter,
       hooksLogPath,
     });
@@ -114,8 +236,8 @@ async function main(): Promise<void> {
       if (splitCodeMode) {
         const cm = await analyzeCodeModeComparison(targets, {
           recent,
-          sinceMs: Number.isFinite(sinceMs) ? sinceMs : undefined,
-          untilMs: Number.isFinite(untilMs) ? untilMs : undefined,
+          sinceMs: effectiveSinceMs,
+          untilMs,
           modelFilter,
           hooksLogPath,
         });
@@ -139,8 +261,8 @@ async function main(): Promise<void> {
     if (splitCodeMode) {
       const cm = await analyzeCodeModeComparison(targets, {
         recent,
-        sinceMs: Number.isFinite(sinceMs) ? sinceMs : undefined,
-        untilMs: Number.isFinite(untilMs) ? untilMs : undefined,
+        sinceMs: effectiveSinceMs,
+        untilMs,
         modelFilter,
         hooksLogPath,
       });
@@ -160,6 +282,7 @@ async function main(): Promise<void> {
     if (!beforePath || !afterPath) {
       throw new Error("compare requires both --before <path> and --after <path>");
     }
+    await assertPathsExist([beforePath, afterPath]);
     const [beforeRes, afterRes] = await Promise.all([
       analyzeClineSessions([beforePath], { hooksLogPath }),
       analyzeClineSessions([afterPath], { hooksLogPath }),

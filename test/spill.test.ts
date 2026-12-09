@@ -312,5 +312,12 @@ describe("spill-on-overflow", () => {
       });
       assert.equal(res, null);
     });
+
+    await withIsolatedSpillEnv(async ({ cacheDir }) => {
+      await fsp.mkdir(cacheDir, { recursive: true });
+      await fsp.writeFile(path.join(cacheDir, "config.json"), JSON.stringify({ spill: false }), "utf8");
+      assert.equal(isSpillEnabled({ CLINE_FAST_CACHE_DIR: cacheDir }), false);
+      assert.equal(isSpillEnabled({ CLINE_FAST_CACHE_DIR: cacheDir, CLINE_FAST_SPILL: "1" }), true);
+    });
   });
 });

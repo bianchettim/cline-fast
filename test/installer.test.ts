@@ -131,4 +131,50 @@ describe("cline-fast installer, config, doctor, and uninstall", () => {
     assert.ok(mcpAfter.mcpServers["chrome-devtools"], "existing MCP server must remain after uninstall");
     assert.equal(mcpAfter.mcpServers["cline-fast"], undefined);
   });
+
+  it("supports --context-profile, --profile full|readonly|minimal, --spill, --repo, config --reset, and doctor spillCache", async () => {
+    const instRo = runInstaller(
+      ["install", "--mode", "mcp", "--context-profile", "ollama-96k", "--profile", "readonly", "--json"],
+      baseEnv,
+    );
+    assert.equal(instRo.status, 0, instRo.stderr);
+    const parsedRo = JSON.parse(instRo.stdout);
+    assert.equal(parsedRo.contextProfile, "ollama-96k");
+    assert.equal(parsedRo.toolProfile, "readonly");
+    assert.deepEqual(parsedRo.pluginSmoke.toolNames.sort(), ["batch_search", "quick_outline", "read_slices"]);
+    assert.deepEqual(parsedRo.mcpSmoke.tools.sort(), ["batch_search", "quick_outline", "read_slices"]);
+
+    const conflict = runInstaller(["install", "--profile", "readonly", "--tools", "batch_search"], baseEnv);
+    assert.equal(conflict.status, 1);
+    assert.match(conflict.stderr, /Cannot combine --profile and --tools/);
+
+    const spillCfg = runInstaller(
+      ["config", "--spill", "off", "--repo", "https://example.com/custom/cline-fast.git", "--json"],
+      baseEnv,
+    );
+    assert.equal(spillCfg.status, 0, spillCfg.stderr);
+    const parsedSpill = JSON.parse(spillCfg.stdout);
+    assert.equal(parsedSpill.updaterConfig.spill, false);
+    assert.equal(parsedSpill.updaterConfig.repoUrl, "https://example.com/custom/cline-fast.git");
+    assert.equal(parsedSpill.effective.spill, false);
+
+    const docSpill = runInstaller(["doctor", "--json"], baseEnv);
+    assert.equal(docSpill.status, 0, docSpill.stderr);
+    const docSpillJson = JSON.parse(docSpill.stdout);
+    assert.equal(docSpillJson.spillCache.enabled, false);
+    assert.equal(docSpillJson.spillCache.source, "config");
+
+    const clearRepo = runInstaller(["config", "--repo", "default", "--spill=on", "--json"], baseEnv);
+    assert.equal(clearRepo.status, 0, clearRepo.stderr);
+    const parsedClear = JSON.parse(clearRepo.stdout);
+    assert.equal(parsedClear.updaterConfig.repoUrl, undefined);
+    assert.equal(parsedClear.effective.spill, true);
+
+    const resetRes = runInstaller(["config", "--reset", "--json"], baseEnv);
+    assert.equal(resetRes.status, 0, resetRes.stderr);
+    const parsedReset = JSON.parse(resetRes.stdout);
+    assert.equal(parsedReset.reset, true);
+    assert.equal(parsedReset.profileConfig.profile, undefined);
+    assert.equal(parsedReset.updaterConfig.spill, undefined);
+  });
 });

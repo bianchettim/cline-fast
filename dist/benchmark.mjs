@@ -3,6 +3,7 @@
 
 
 // src/benchmark.ts
+import { promises as fs2 } from "node:fs";
 import path3 from "node:path";
 
 // src/benchmark-core.ts
@@ -25,6 +26,11 @@ var ALL_TOOLS = [
   "run_script"
 ];
 var ALL_TOOL_SET = new Set(ALL_TOOLS);
+var TOOL_PROFILES = {
+  full: [...CORE_TOOLS],
+  readonly: ["batch_search", "quick_outline", "read_slices"],
+  minimal: ["batch_search", "apply_edits", "run_checks"]
+};
 function getClineHomeDir(env = process.env) {
   if (process.platform === "win32") {
     const userProfile = env.USERPROFILE?.trim();
@@ -138,6 +144,7 @@ function countLogicalActions(toolName, input) {
   if (toolName === "read_slices") {
     let total = 0;
     if (Array.isArray(input?.outlines)) total += input.outlines.length;
+    if (Array.isArray(input?.symbols)) total += input.symbols.length;
     if (Array.isArray(input?.slices)) total += input.slices.length;
     if (Array.isArray(input?.lineRanges)) total += input.lineRanges.length;
     return Math.max(1, total);
@@ -217,7 +224,18 @@ async function loadClineSession(sessionPath) {
 }
 async function discoverClineSessions(sessionsRoot, env = process.env) {
   const root = sessionsRoot ? path2.resolve(sessionsRoot) : path2.join(getClineDataDir(env), "sessions");
-  const entries = await fs.readdir(root, { withFileTypes: true }).catch(() => []);
+  let entries;
+  try {
+    entries = await fs.readdir(root, { withFileTypes: true });
+  } catch (err) {
+    const code = err && typeof err === "object" && "code" in err && typeof err.code === "string" ? err.code : "";
+    if (code === "EACCES" || code === "EPERM") {
+      throw new Error(
+        `permission denied (${code}) accessing sessions directory: ${root} \u2014 check agent/OS sandbox read access to the Cline sessions directory or run outside sandbox`
+      );
+    }
+    return [];
+  }
   const dirs = entries.filter((e) => e.isDirectory() && e.name.startsWith("session_")).map((e) => path2.join(root, e.name));
   return dirs.sort();
 }
@@ -621,6 +639,113 @@ function formatCompareReport(before, after) {
   ].join("\n");
 }
 
+// src/utils/benchmark-cli-helpers.ts
+var MAX_RELATIVE_TIME_VALUE = 36500;
+var MAX_DAYS_VALUE = 3650;
+var MAX_TIME_FILTER_LENGTH = 64;
+var POSITIVE_INT_RE = /^\d{1,16}$/;
+var RELATIVE_TIME_RE = /^(\d{1,5})([mhdw])$/i;
+var ISO_DATE_PREFIX_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](.+))?$/i;
+var ISO_TIME_PART_RE = /^(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(?: ?(?:(z)|([+-])(\d{2}):?(\d{2})))?$/i;
+function hasUnsafeControlChars(value) {
+  return value.includes("\0") || value.includes("\r") || value.includes("\n");
+}
+function parsePositiveInt(raw, max = Number.MAX_SAFE_INTEGER) {
+  if (!POSITIVE_INT_RE.test(raw)) return null;
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < 1 || n > max) return null;
+  return n;
+}
+function isLeapYear(year) {
+  return year % 4 === 0 && year % 100 !== 0 || year % 400 === 0;
+}
+function daysInMonth(year, month) {
+  if (month === 2) return isLeapYear(year) ? 29 : 28;
+  if (month === 4 || month === 6 || month === 9 || month === 11) return 30;
+  return 31;
+}
+function isValidCalendarDate(year, month, day) {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) {
+    return false;
+  }
+  if (month < 1 || month > 12) return false;
+  return day >= 1 && day <= daysInMonth(year, month);
+}
+function parseTimeFilter(raw, opts = {}) {
+  if (typeof raw !== "string" || hasUnsafeControlChars(raw)) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_TIME_FILTER_LENGTH) return null;
+  const nowMs = opts.nowMs ?? Date.now();
+  if (!Number.isFinite(nowMs)) return null;
+  const endOfDayIfDateOnly = opts.endOfDayIfDateOnly ?? false;
+  const lower = trimmed.toLowerCase();
+  if (lower === "now") {
+    return nowMs;
+  }
+  if (lower === "today" || lower === "yesterday") {
+    const d = new Date(nowMs);
+    const year2 = d.getFullYear();
+    const month2 = d.getMonth();
+    const day2 = d.getDate() - (lower === "yesterday" ? 1 : 0);
+    const boundary = endOfDayIfDateOnly ? new Date(year2, month2, day2, 23, 59, 59, 999) : new Date(year2, month2, day2, 0, 0, 0, 0);
+    const ms2 = boundary.getTime();
+    return Number.isFinite(ms2) ? ms2 : null;
+  }
+  const relMatch = RELATIVE_TIME_RE.exec(trimmed);
+  if (relMatch) {
+    const amount = Number(relMatch[1]);
+    if (!Number.isSafeInteger(amount) || amount < 1 || amount > MAX_RELATIVE_TIME_VALUE) {
+      return null;
+    }
+    const unit = relMatch[2].toLowerCase();
+    const unitMs = unit === "m" ? 6e4 : unit === "h" ? 36e5 : unit === "d" ? 864e5 : 7 * 864e5;
+    const ms2 = nowMs - amount * unitMs;
+    return Number.isFinite(ms2) ? ms2 : null;
+  }
+  const isoMatch = ISO_DATE_PREFIX_RE.exec(trimmed);
+  if (!isoMatch) return null;
+  const yearStr = isoMatch[1];
+  const monthStr = isoMatch[2];
+  const dayStr = isoMatch[3];
+  const year = Number(yearStr);
+  const month = Number(monthStr);
+  const day = Number(dayStr);
+  if (!isValidCalendarDate(year, month, day)) return null;
+  const timePart = isoMatch[4];
+  if (timePart === void 0) {
+    const normalized2 = endOfDayIfDateOnly ? `${yearStr}-${monthStr}-${dayStr}T23:59:59.999Z` : `${yearStr}-${monthStr}-${dayStr}T00:00:00.000Z`;
+    const ms2 = Date.parse(normalized2);
+    return Number.isFinite(ms2) ? ms2 : null;
+  }
+  const timeMatch = ISO_TIME_PART_RE.exec(timePart);
+  if (!timeMatch) return null;
+  const hourStr = timeMatch[1];
+  const minStr = timeMatch[2];
+  const secStr = timeMatch[3] ?? "00";
+  const fracStr = timeMatch[4];
+  const zFlag = timeMatch[5];
+  const tzSign = timeMatch[6];
+  const tzHourStr = timeMatch[7];
+  const tzMinStr = timeMatch[8];
+  const hour = Number(hourStr);
+  const min = Number(minStr);
+  const sec = Number(secStr);
+  if (hour > 23 || min > 59 || sec > 59) return null;
+  let tzPart = "";
+  if (zFlag) {
+    tzPart = "Z";
+  } else if (tzSign && tzHourStr && tzMinStr) {
+    const tzHour = Number(tzHourStr);
+    const tzMin = Number(tzMinStr);
+    if (tzHour > 23 || tzMin > 59) return null;
+    tzPart = `${tzSign}${tzHourStr}:${tzMinStr}`;
+  }
+  const msPart = fracStr ? `.${fracStr.padEnd(3, "0").slice(0, 3)}` : "";
+  const normalized = `${yearStr}-${monthStr}-${dayStr}T${hourStr}:${minStr}:${secStr}${msPart}${tzPart}`;
+  const ms = Date.parse(normalized);
+  return Number.isFinite(ms) ? ms : null;
+}
+
 // src/benchmark.ts
 function printHelp() {
   process.stdout.write(
@@ -628,19 +753,61 @@ function printHelp() {
       "cline-fast offline session benchmark CLI",
       "",
       "Usage:",
-      "  node dist/benchmark.mjs analyze --local [--recent N] [--since ISO] [--until ISO] [--model substr] [--split-usage] [--split-code-mode] [--json]",
-      "  node dist/benchmark.mjs analyze <sessionPath...> [--split-usage] [--split-code-mode] [--json]",
+      "  node dist/benchmark.mjs analyze --local [--recent <N>] [--since <TIME>] [--until <TIME>] [--days <N>] [--model <substr>] [--data-dir <dir>] [--split-usage] [--split-code-mode] [--json]",
+      "  node dist/benchmark.mjs analyze <sessionPath...> [--recent <N>] [--since <TIME>] [--until <TIME>] [--days <N>] [--model <substr>] [--split-usage] [--split-code-mode] [--json]",
       "  node dist/benchmark.mjs compare --before <path> --after <path> [--json]",
+      "",
+      "Time filters:",
+      "  --since / --until  ISO-8601 date/timestamp (e.g. 2026-11-19) or relative window (7d, 24h, 30m, 2w, today, yesterday, now)",
+      `  --days <N>         Analyze sessions from the last N days (1..${MAX_DAYS_VALUE}; cannot combine with --since)`,
       ""
     ].join("\n")
   );
 }
-function takeFlag(args, idx, flag) {
-  const val = args[idx + 1];
-  if (!val || val.startsWith("-")) {
-    throw new Error(`Missing value after ${flag}`);
+async function assertPathsExist(paths) {
+  for (const p of paths) {
+    try {
+      await fs2.stat(path3.resolve(p));
+    } catch (err) {
+      const code = err && typeof err === "object" && "code" in err && typeof err.code === "string" ? err.code : "";
+      if (code === "EACCES" || code === "EPERM") {
+        throw new Error(
+          `permission denied (${code}) accessing path: ${p} \u2014 check agent/OS sandbox read access to the Cline sessions directory or run outside sandbox`
+        );
+      }
+      throw new Error(`path does not exist: ${p}`);
+    }
   }
-  return val;
+}
+function parseTimeOption(flagName, raw, fromEquals, endOfDayIfDateOnly, nowMs) {
+  if (raw === void 0 || !fromEquals && raw.startsWith("--")) {
+    throw new Error(
+      `${flagName} requires a value (ISO-8601 date/timestamp or relative window like 7d, 24h, today, yesterday)`
+    );
+  }
+  const parsed = parseTimeFilter(raw, { endOfDayIfDateOnly, nowMs });
+  if (parsed === null) {
+    throw new Error(
+      `${flagName} must be a valid ISO-8601 date/timestamp or relative window (e.g. 2026-11-19, 7d, 24h, 30m, 2w, today, yesterday, now)`
+    );
+  }
+  return parsed;
+}
+function takeValueFlag(args, index, flagName) {
+  const token = args[index];
+  const prefix = `${flagName}=`;
+  if (token.startsWith(prefix)) {
+    return {
+      value: token.slice(prefix.length),
+      nextIndex: index,
+      fromEquals: true
+    };
+  }
+  const next = args[index + 1];
+  if (next === void 0 || next.startsWith("--")) {
+    throw new Error(`Missing value after ${flagName}`);
+  }
+  return { value: next, nextIndex: index + 1, fromEquals: false };
 }
 async function main() {
   const args = process.argv.slice(2);
@@ -653,6 +820,9 @@ async function main() {
   let recent;
   let sinceMs;
   let untilMs;
+  let days;
+  let hasSince = false;
+  let hasDays = false;
   let modelFilter;
   let splitUsage = false;
   let splitCodeMode = false;
@@ -661,33 +831,68 @@ async function main() {
   let afterPath;
   let dataDir;
   const positionals = [];
+  const nowMs = Date.now();
   for (let i = 1; i < args.length; i++) {
     const a = args[i];
-    if (a === "--local") local = true;
-    else if (a === "--split-usage") splitUsage = true;
-    else if (a === "--split-code-mode") splitCodeMode = true;
-    else if (a === "--json") json = true;
-    else if (a === "--recent") {
-      recent = Number.parseInt(takeFlag(args, i, a), 10);
-      i++;
-    } else if (a === "--since") {
-      sinceMs = Date.parse(takeFlag(args, i, a));
-      i++;
-    } else if (a === "--until") {
-      untilMs = Date.parse(takeFlag(args, i, a));
-      i++;
-    } else if (a === "--model") {
-      modelFilter = takeFlag(args, i, a);
-      i++;
-    } else if (a === "--before") {
-      beforePath = takeFlag(args, i, a);
-      i++;
-    } else if (a === "--after") {
-      afterPath = takeFlag(args, i, a);
-      i++;
-    } else if (a === "--data-dir") {
-      dataDir = takeFlag(args, i, a);
-      i++;
+    if (a === "--local") {
+      local = true;
+    } else if (a === "--split-usage") {
+      splitUsage = true;
+    } else if (a === "--split-code-mode") {
+      splitCodeMode = true;
+    } else if (a === "--json") {
+      json = true;
+    } else if (a === "--recent" || a.startsWith("--recent=")) {
+      const taken = takeValueFlag(args, i, "--recent");
+      const parsed = parsePositiveInt(taken.value);
+      if (parsed === null) {
+        throw new Error("--recent must be a positive integer");
+      }
+      recent = parsed;
+      i = taken.nextIndex;
+    } else if (a === "--since" || a.startsWith("--since=")) {
+      const fromEquals = a.startsWith("--since=");
+      const nextIdx = fromEquals ? i : i + 1;
+      const raw = fromEquals ? a.slice("--since=".length) : args[nextIdx];
+      sinceMs = parseTimeOption("--since", raw, fromEquals, false, nowMs);
+      hasSince = true;
+      i = nextIdx;
+    } else if (a === "--until" || a.startsWith("--until=")) {
+      const fromEquals = a.startsWith("--until=");
+      const nextIdx = fromEquals ? i : i + 1;
+      const raw = fromEquals ? a.slice("--until=".length) : args[nextIdx];
+      untilMs = parseTimeOption("--until", raw, fromEquals, true, nowMs);
+      i = nextIdx;
+    } else if (a === "--days" || a.startsWith("--days=")) {
+      const fromEquals = a.startsWith("--days=");
+      const nextIdx = fromEquals ? i : i + 1;
+      const raw = fromEquals ? a.slice("--days=".length) : args[nextIdx];
+      const parsed = raw !== void 0 ? parsePositiveInt(raw, MAX_DAYS_VALUE) : null;
+      if (parsed === null) {
+        throw new Error(`--days must be a positive integer between 1 and ${MAX_DAYS_VALUE}`);
+      }
+      days = parsed;
+      hasDays = true;
+      i = nextIdx;
+    } else if (a === "--model" || a.startsWith("--model=")) {
+      const taken = takeValueFlag(args, i, "--model");
+      modelFilter = taken.value;
+      i = taken.nextIndex;
+    } else if (a === "--before" || a.startsWith("--before=")) {
+      const taken = takeValueFlag(args, i, "--before");
+      beforePath = taken.value;
+      i = taken.nextIndex;
+    } else if (a === "--after" || a.startsWith("--after=")) {
+      const taken = takeValueFlag(args, i, "--after");
+      afterPath = taken.value;
+      i = taken.nextIndex;
+    } else if (a === "--data-dir" || a.startsWith("--data-dir=")) {
+      const taken = takeValueFlag(args, i, "--data-dir");
+      if (hasUnsafeControlChars(taken.value)) {
+        throw new Error("--data-dir contains invalid control characters");
+      }
+      dataDir = taken.value;
+      i = taken.nextIndex;
     } else if (a === "-h" || a === "--help") {
       printHelp();
       return;
@@ -697,19 +902,34 @@ async function main() {
       positionals.push(a);
     }
   }
+  if (hasDays && hasSince) {
+    throw new Error("--days cannot be combined with --since");
+  }
+  const effectiveSinceMs = days !== void 0 ? nowMs - days * 864e5 : sinceMs;
+  if (effectiveSinceMs !== void 0 && untilMs !== void 0 && effectiveSinceMs > untilMs) {
+    throw new Error(
+      hasDays ? "--days window starts after --until" : "--since must be earlier than or equal to --until"
+    );
+  }
   const effectiveEnv = dataDir ? { ...process.env, CLINE_DATA_DIR: dataDir } : process.env;
   const hooksLogPath = path3.join(getClineDataDir(effectiveEnv), "logs", "hooks.jsonl");
   if (cmd === "analyze") {
+    if (!local && positionals.length === 0) {
+      throw new Error("Pass --local or one or more session directories/message files.");
+    }
+    if (!local) {
+      await assertPathsExist(positionals);
+    }
     const targets = local ? await discoverClineSessions(void 0, effectiveEnv) : positionals;
     if (targets.length === 0) {
       throw new Error(
-        local ? `No Cline sessions found under ${path3.join(getClineDataDir(effectiveEnv), "sessions")}` : "Pass --local or one or more session directories/message files."
+        `No Cline sessions found under ${path3.join(getClineDataDir(effectiveEnv), "sessions")}`
       );
     }
     const res = await analyzeClineSessions(targets, {
       recent,
-      sinceMs: Number.isFinite(sinceMs) ? sinceMs : void 0,
-      untilMs: Number.isFinite(untilMs) ? untilMs : void 0,
+      sinceMs: effectiveSinceMs,
+      untilMs,
       modelFilter,
       hooksLogPath
     });
@@ -717,8 +937,8 @@ async function main() {
       if (splitCodeMode) {
         const cm = await analyzeCodeModeComparison(targets, {
           recent,
-          sinceMs: Number.isFinite(sinceMs) ? sinceMs : void 0,
-          untilMs: Number.isFinite(untilMs) ? untilMs : void 0,
+          sinceMs: effectiveSinceMs,
+          untilMs,
           modelFilter,
           hooksLogPath
         });
@@ -751,8 +971,8 @@ ${formatCompareReport(res.withoutClineFast, res.withClineFast)}
     if (splitCodeMode) {
       const cm = await analyzeCodeModeComparison(targets, {
         recent,
-        sinceMs: Number.isFinite(sinceMs) ? sinceMs : void 0,
-        untilMs: Number.isFinite(untilMs) ? untilMs : void 0,
+        sinceMs: effectiveSinceMs,
+        untilMs,
         modelFilter,
         hooksLogPath
       });
@@ -777,6 +997,7 @@ ${formatCompareReport(cm.standardFast, cm.withCodeMode)}
     if (!beforePath || !afterPath) {
       throw new Error("compare requires both --before <path> and --after <path>");
     }
+    await assertPathsExist([beforePath, afterPath]);
     const [beforeRes, afterRes] = await Promise.all([
       analyzeClineSessions([beforePath], { hooksLogPath }),
       analyzeClineSessions([afterPath], { hooksLogPath })

@@ -349,5 +349,25 @@ describe("cline-fast updater", () => {
     assert.equal(hijackedCheck.status, "error");
     assert.match(hijackedCheck.message, /possible tag hijack or force re-tag/i);
     assert.equal(await readInstalledVersion(targetPlugin), "0.2.0");
+
+    // #178: CLINE_FAST_REQUIRE_CHECKSUMS=1 enforces checksums on untagged/main channel refs
+    const mainTarget = path.join(rootTmp, "main-req-checksum-target");
+    await seedPluginTree(mainTarget, "0.2.0");
+    const mainHome = path.join(rootTmp, "main-req-checksum-home");
+    const mainEnv: NodeJS.ProcessEnv = {
+      ...hijackEnv,
+      HOME: mainHome,
+      USERPROFILE: mainHome,
+      CLINE_FAST_CACHE_DIR: path.join(mainHome, ".cline", "cache", "cline-fast"),
+      CLINE_FAST_REQUIRE_CHECKSUMS: "1",
+    };
+    const mainBlocked = await runPluginUpdate({
+      pluginDir: mainTarget,
+      channel: "main",
+      env: mainEnv,
+    });
+    assert.equal(mainBlocked.status, "error");
+    assert.match(mainBlocked.message, /SHA256SUMS\.txt verification required/);
+    assert.equal(await readInstalledVersion(mainTarget), "0.2.0");
   });
 });

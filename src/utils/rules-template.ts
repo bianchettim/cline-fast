@@ -49,10 +49,10 @@ export function renderRoutingRules(
       "",
       "| Task | Tool | Notes |",
       "| :--- | :--- | :--- |",
-      "| Searches, globs, fuzzy paths, or read-only `git` (`status`/`diff`/`log`/`show`) | `batch_search` | Prefer over `search_codebase`; NEVER shell out `rg`/`grep`/`find`/`ls`/`git status` (up to 20 queries/call) |",
-      "| Inspect unknown large files (>300 lines) | `quick_outline` (or `read_slices`) | NEVER shell out `grep \"def \"`/`\"function\"`; map ranges first, then `read_files(start_line, end_line)` |",
+      "| Searches, globs, fuzzy paths, or read-only `git` (`status`/`diff`/`log`/`show`) | `batch_search` | Prefer over `search_codebase`; NEVER shell out `rg`/`grep`/`find`/`ls`/`git status` (text/regex/`symbol`/`related`, `enclosing: true`, <=20 queries) |",
+      "| Inspect unknown large files (>300 lines) | `quick_outline` (or `read_slices`) | NEVER shell out `grep \"def \"`/`\"function\"`; `mode: \"skeleton\"` or `read_slices.symbols` (`path::sym`), then `read_files(start_line, end_line)` |",
       "| Edit >=2 hunks/files or edit + verify | `apply_edits` | Prefer over repeated `editor` calls; omit bounds on unique targets (`<=50`-line drifts auto-recover); `diff: true`, `bestEffort: true` |",
-      "| Run >=2 independent build/lint/test/diagnostic/SSH commands | `run_checks` | Prefer over multiple `run_commands`; concurrent execution + `compact` failure folding |",
+      "| Run >=2 independent build/lint/test/diagnostic/SSH commands | `run_checks` | Prefer over multiple `run_commands` (1 short cmd -> `run_commands`); `compact` failure folding + `CI=1` default + `failFast` |",
     ];
     if (hasCodeMode) {
       lines.push(
@@ -101,11 +101,11 @@ export function renderRoutingRules(
     "",
     "| Task | Preferred Tool | Why |",
     "| :--- | :--- | :--- |",
-    "| Run text/regex/glob/fuzzy/read-only `git` queries | `batch_search` | Prefer over `search_codebase` & shell `grep`/`rg`/`find`/`ls`: up to 20 concurrent queries in 1 call |",
-    "| Map unknown files (>300 lines) before reading | `quick_outline` (or `read_slices`) | Never shell out `grep \"def \"`; returns symbol/section line ranges across up to 40 files |",
+    "| Run text/regex/`symbol`/`related`/glob/fuzzy/read-only `git` queries | `batch_search` | Prefer over `search_codebase` & shell `grep`/`rg`/`find`/`ls`: `enclosing: true`, skips lockfiles/`*.min.*`/`*.map`, <=20 queries |",
+    "| Map unknown files (>300 lines) before reading | `quick_outline` (or `read_slices`) | Never shell out `grep \"def \"`; supports `mode: \"skeleton\"` & `read_slices.symbols` (`path::sym`) across 5–8 files (max 40) |",
     "| Read small files (<300 lines) or known line ranges | Built-in `read_files(start_line, end_line)` | Exact targeted reads with no wasted tokens |",
-    "| Edit >=2 hunks, create/update >=2 files, or edit + verify | `apply_edits` | Prefer over repeated `editor` calls: atomic multi-file writes (`bestEffort: true` for >=3 files) + inline `verify` |",
-    "| Run >=2 independent build, lint, test, diagnostic, or SSH commands | `run_checks` | Prefer over multiple `run_commands`: bounded concurrent execution + head-tail folded failures (`compact`) |",
+    "| Edit >=2 hunks, create/update >=2 files, or edit + verify | `apply_edits` | Prefer over repeated `editor` calls: atomic multi-file writes (`bestEffort: true` for >=3 files) + inline `verify` (`CI=1`) |",
+    "| Run >=2 independent build, lint, test, diagnostic, or SSH commands | `run_checks` | Prefer over multiple `run_commands` (single short cmd -> `run_commands`): concurrent execution + `failFast` + `compact` failure folding |",
   ];
   if (hasCodeMode) {
     lines.push(

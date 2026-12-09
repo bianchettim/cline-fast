@@ -2757,4 +2757,30 @@ describe("apply_edits", () => {
     assert.equal(detectWhitespaceMismatchHint(hugeLines, target500), null);
     assert.ok(performance.now() - t0 < 100);
   });
+
+  it("reports NonUtf8FileError encoding on legacy bytes and hydrates error context on failing verify", async () => {
+    const gbkFile = path.join(tmpDir, "gb18030-reject.py");
+    await fs.writeFile(
+      gbkFile,
+      Buffer.concat([Buffer.from("# ", "ascii"), Buffer.from([0xb2, 0xe2, 0xca, 0xd4]), Buffer.from("\nx = 1\n", "ascii")]),
+    );
+    const nonUtf8Res = await runApplyEdits({
+      cwd: tmpDir,
+      edits: [{ path: "gb18030-reject.py", hunks: [{ target: "x = 1", replacement: "x = 2" }] }],
+    });
+    assert.equal(nonUtf8Res.isError, true);
+    assert.match(nonUtf8Res.text, /gb18030|not valid UTF-8/i);
+
+    const hydFile = path.join(tmpDir, "verify-hydrate.ts");
+    await fs.writeFile(hydFile, "export const v = 1;\nexport const bad = stillBroken;\n", "utf8");
+    const verifyRes = await runApplyEdits({
+      cwd: tmpDir,
+      edits: [{ path: "verify-hydrate.ts", hunks: [{ target: "export const v = 1;", replacement: "export const v = 2;" }] }],
+      verify: `${JSON.stringify(process.execPath)} -e "console.error('verify-hydrate.ts:2: error bad CI=' + process.env.CI); process.exit(1);"`,
+    });
+    assert.equal(verifyRes.isError, false);
+    assert.match(verifyRes.text, /Verify \[FAIL/);
+    assert.match(verifyRes.text, /CI=1/);
+    assert.match(verifyRes.text, /export const bad = stillBroken;/);
+  });
 });

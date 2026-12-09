@@ -4,7 +4,7 @@ set -eu
 # cline-fast one-command installer for macOS / Linux
 # Local usage:
 #   ./install.sh
-#   ./install.sh --mode mcp --profile ollama-64k
+#   ./install.sh --mode mcp --context-profile ollama-64k
 #   ./install.sh --project /path/to/repo
 #   ./install.sh doctor
 #   ./install.sh uninstall
