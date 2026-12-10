@@ -9,7 +9,7 @@ describe("read_slices", () => {
   let tmpDir: string;
 
   before(async () => {
-    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-slices-"));
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "cline-fast-slices-"));
 
     await fs.writeFile(
       path.join(tmpDir, "sample.ts"),
@@ -1274,7 +1274,7 @@ describe("read_slices", () => {
   });
 
   it("coerces bare single strings for paths/outlines/lineRanges, preserves corruption guards, and appends 1-line examples on validation errors", async () => {
-    const bareDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-bare-str-"));
+    const bareDir = await fs.mkdtemp(path.join(os.tmpdir(), "cline-fast-bare-str-"));
     try {
       await fs.writeFile(
         path.join(bareDir, "app.ts"),

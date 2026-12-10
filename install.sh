@@ -73,6 +73,12 @@ fi
 
 # Remote clone mode when executed via pipe (e.g. curl -fsSL ... | sh)
 REPO_URL="${CLINE_FAST_REPO:-${DEFAULT_REPO}}"
+case "${REPO_URL}" in
+  -*)
+    echo "Error: Invalid CLINE_FAST_REPO value: repository URL must not start with '-'." >&2
+    exit 1
+    ;;
+esac
 
 if ! command -v git >/dev/null 2>&1; then
   echo "Error: git is required for remote installation." >&2
@@ -86,7 +92,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 echo "Cloning cline-fast from ${REPO_URL}..."
-git clone --depth 1 "${REPO_URL}" "${TMP_CLONE}"
+git clone --depth 1 -- "${REPO_URL}" "${TMP_CLONE}"
 
 if [ "${HAS_SUBCMD}" -eq 1 ]; then
   node "${TMP_CLONE}/scripts/install.mjs" "$@"

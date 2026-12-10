@@ -27,7 +27,8 @@ Consolida ricerche frammentate, esplorazione dei simboli su file grandi, modific
 
 ```bash
 # Tramite Cline CLI direttamente da GitHub
-cline-cli plugin install --git github.com/bianchettim/cline-fast
+cline plugin install --git https://github.com/bianchettim/cline-fast.git
+# (oppure `cline-cli plugin install --git https://github.com/bianchettim/cline-fast.git`)
 
 # Oppure tramite installer a comando singolo (macOS / Linux)
 curl -fsSL https://raw.githubusercontent.com/bianchettim/cline-fast/main/install.sh | sh
@@ -177,8 +178,10 @@ npm run build
 npm test
 ```
 
-## Attribuzione e Licenza
+## Attribuzione, Sicurezza e Licenza
 
-Licenza MIT — vedi [LICENSE](LICENSE).
+- Licenza MIT — vedi [LICENSE](LICENSE).
+- Modello di sicurezza e audit supply-chain — vedi [SECURITY.md](SECURITY.md).
+- Contributi e flusso di rilascio — vedi [CONTRIBUTING.md](CONTRIBUTING.md).
 
 Porting di [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast) (MIT) adattato per Cline Desktop, plugin ClineCore e workflow locali con Ollama.

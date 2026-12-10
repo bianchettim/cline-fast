@@ -15,7 +15,7 @@ describe("apply_edits", () => {
   let tmpDir: string;
 
   before(async () => {
-    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-edits-"));
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "cline-fast-edits-"));
   });
 
   after(async () => {

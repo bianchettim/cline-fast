@@ -3,11 +3,14 @@
   "version": "0.3.5",
   "description": "Latency, context-budget & tool-call accelerator plugin and MCP server for Cline Desktop and Cline CLI (optimized for local Ollama 64K/96K and cloud workflows)",
   "type": "module",
-  "author": "Marcello Bianchetti <bianchettim@gmail.com>",
+  "author": "Marcello Bianchetti <bianchettim@users.noreply.github.com>",
   "homepage": "https://github.com/bianchettim/cline-fast#readme",
   "repository": {
     "type": "git",
     "url": "https://github.com/bianchettim/cline-fast.git"
+  },
+  "bugs": {
+    "url": "https://github.com/bianchettim/cline-fast/issues"
   },
   "license": "MIT",
   "engines": {
@@ -44,7 +47,9 @@
     "install.sh",
     "install.ps1",
     "README.md",
+    "README.it.md",
     "CHANGELOG.md",
+    "SECURITY.md",
     "LICENSE"
   ],
   "scripts": {

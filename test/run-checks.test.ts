@@ -131,7 +131,7 @@ describe("run_checks", () => {
     assert.equal(empty.isError, true);
 
     const badSubCwd = await runChecks({
-      commands: [{ name: "badcwd", command: "echo hi", cwd: "/nonexistent-agy-fast-dir-12345" }],
+      commands: [{ name: "badcwd", command: "echo hi", cwd: "/nonexistent-cline-fast-dir-12345" }],
     });
     assert.equal(badSubCwd.isError, true);
     assert.match(badSubCwd.text, /does not exist/);
@@ -756,23 +756,23 @@ describe("run_checks", () => {
 
   if (process.platform === "win32") {
     it("executes PowerShell $env: variables, UTF-8 Unicode output, and cmdlets cleanly on Windows", async () => {
-      const prev = process.env.AGY_FAST_PWSH_TEST;
-      process.env.AGY_FAST_PWSH_TEST = "pwsh_env_expanded_ok";
+      const prev = process.env.CLINE_FAST_PWSH_TEST;
+      process.env.CLINE_FAST_PWSH_TEST = "pwsh_env_expanded_ok";
       try {
         const res = await runChecks({
           outputMode: "full",
           commands: [
             {
               name: "win-ps-env",
-              command: `${nodeBin} -e "console.log(process.argv[1])" "$Env:AGY_FAST_PWSH_TEST"`,
+              command: `${nodeBin} -e "console.log(process.argv[1])" "$Env:CLINE_FAST_PWSH_TEST"`,
             },
             {
               name: "win-ps-unicode",
-              command: 'Write-Output "✔ 🚀 $Env:AGY_FAST_PWSH_TEST"',
+              command: 'Write-Output "✔ 🚀 $Env:CLINE_FAST_PWSH_TEST"',
             },
             {
               name: "win-missing-cmd-encoding",
-              command: "agy_fast_nonexistent_cmd_xyz --version",
+              command: "cline_fast_nonexistent_cmd_xyz --version",
             },
           ],
         });
@@ -782,9 +782,9 @@ describe("run_checks", () => {
         assert.doesNotMatch(res.text, /\uFFFD/);
       } finally {
         if (prev === undefined) {
-          delete process.env.AGY_FAST_PWSH_TEST;
+          delete process.env.CLINE_FAST_PWSH_TEST;
         } else {
-          process.env.AGY_FAST_PWSH_TEST = prev;
+          process.env.CLINE_FAST_PWSH_TEST = prev;
         }
       }
     });
@@ -839,7 +839,7 @@ describe("run_checks", () => {
         assert.ok(resNoTaskkill.durationMs < 1400, `expected fallbackKill before settle timer, got ${resNoTaskkill.durationMs}ms`);
 
         // 3. Invalid SystemRoot (nonexistent bin + invalid cwd) also emits async ENOENT handled by fallbackKill
-        process.env.SystemRoot = path.join(os.tmpdir(), "agy-fast-nonexistent-sysroot");
+        process.env.SystemRoot = path.join(os.tmpdir(), "cline-fast-nonexistent-sysroot");
         const resBadSysRoot = await execBinaryAsync(
           process.execPath,
           ["-e", "setTimeout(() => {}, 10000)"],
