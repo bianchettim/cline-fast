@@ -2773,14 +2773,27 @@ describe("apply_edits", () => {
 
     const hydFile = path.join(tmpDir, "verify-hydrate.ts");
     await fs.writeFile(hydFile, "export const v = 1;\nexport const bad = stillBroken;\n", "utf8");
-    const verifyRes = await runApplyEdits({
-      cwd: tmpDir,
-      edits: [{ path: "verify-hydrate.ts", hunks: [{ target: "export const v = 1;", replacement: "export const v = 2;" }] }],
-      verify: `${JSON.stringify(process.execPath)} -e "console.error('verify-hydrate.ts:2: error bad CI=' + process.env.CI); process.exit(1);"`,
-    });
-    assert.equal(verifyRes.isError, false);
-    assert.match(verifyRes.text, /Verify \[FAIL/);
-    assert.match(verifyRes.text, /CI=1/);
-    assert.match(verifyRes.text, /export const bad = stillBroken;/);
+    const savedCiEntries = Object.entries(process.env).filter(
+      ([k]) => k.toUpperCase() === "CI",
+    );
+    for (const [k] of savedCiEntries) delete process.env[k];
+    try {
+      const verifyRes = await runApplyEdits({
+        cwd: tmpDir,
+        edits: [{ path: "verify-hydrate.ts", hunks: [{ target: "export const v = 1;", replacement: "export const v = 2;" }] }],
+        verify: `${JSON.stringify(process.execPath)} -e "console.error('verify-hydrate.ts:2: error bad CI=' + process.env.CI); process.exit(1);"`,
+      });
+      assert.equal(verifyRes.isError, false);
+      assert.match(verifyRes.text, /Verify \[FAIL/);
+      assert.match(verifyRes.text, /CI=1/);
+      assert.match(verifyRes.text, /export const bad = stillBroken;/);
+    } finally {
+      for (const [k] of Object.entries(process.env)) {
+        if (k.toUpperCase() === "CI") delete process.env[k];
+      }
+      for (const [k, v] of savedCiEntries) {
+        if (v !== undefined) process.env[k] = v;
+      }
+    }
   });
 });

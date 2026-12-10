@@ -1167,19 +1167,41 @@ describe("run_checks", () => {
       assert.match(failFastRes.text, /skipped \(failFast\)/);
       assert.doesNotMatch(failFastRes.text, /SHOULD_NOT_RUN/);
 
-      // CI=1 by default, overridable via CI=
-      const ciRes = await runChecks({
-        cwd: tmpDir,
-        commands: [
-          { name: "ci-default", command: `${nodeBin} -e "console.log('CI=' + process.env.CI)"` },
-          ...(process.platform !== "win32"
-            ? [{ name: "ci-clear", command: `CI= ${nodeBin} -e "console.log('CI=' + process.env.CI)"` }]
-            : []),
-        ],
-      });
-      assert.match(ciRes.text, /CI=1/);
-      if (process.platform !== "win32") {
-        assert.match(ciRes.text, /CI=\n|CI=$/m);
+      // CI=1 by default when unset, preserves caller CI=true, overridable via CI=
+      const savedCiEntries = Object.entries(process.env).filter(
+        ([k]) => k.toUpperCase() === "CI",
+      );
+      for (const [k] of savedCiEntries) delete process.env[k];
+      try {
+        const ciRes = await runChecks({
+          cwd: tmpDir,
+          commands: [
+            { name: "ci-default", command: `${nodeBin} -e "console.log('CI=' + process.env.CI)"` },
+            ...(process.platform !== "win32"
+              ? [{ name: "ci-clear", command: `CI= ${nodeBin} -e "console.log('CI=' + process.env.CI)"` }]
+              : []),
+          ],
+        });
+        assert.match(ciRes.text, /CI=1/);
+        if (process.platform !== "win32") {
+          assert.match(ciRes.text, /CI=\n|CI=$/m);
+        }
+
+        process.env.CI = "true";
+        const ciCallerRes = await runChecks({
+          cwd: tmpDir,
+          commands: [
+            { name: "ci-caller", command: `${nodeBin} -e "console.log('CI=' + process.env.CI)"` },
+          ],
+        });
+        assert.match(ciCallerRes.text, /CI=true/);
+      } finally {
+        for (const [k] of Object.entries(process.env)) {
+          if (k.toUpperCase() === "CI") delete process.env[k];
+        }
+        for (const [k, v] of savedCiEntries) {
+          if (v !== undefined) process.env[k] = v;
+        }
       }
 
       // Error-context hydration and watch-mode timeout hint
