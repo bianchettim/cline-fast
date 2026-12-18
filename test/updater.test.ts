@@ -13,10 +13,15 @@ import {
   consumeSnapshotUpdateNotice,
   detectTagHijack,
   extractGithubSlug,
+  fetchReleaseChecksumsAsset,
   getUpdaterPaths,
+  isValidRepoUrlFormat,
+  parseAutoUpdateMode,
   parseSha256Sums,
+  parseUpdateChannel,
   pickLatestSemverTag,
   readInstalledVersion,
+  readUpdaterConfig,
   readUpdateState,
   resolveUpdaterSettings,
   runPluginUpdate,
@@ -369,5 +374,114 @@ describe("cline-fast updater", () => {
     assert.equal(mainBlocked.status, "error");
     assert.match(mainBlocked.message, /SHA256SUMS\.txt verification required/);
     assert.equal(await readInstalledVersion(mainTarget), "0.2.0");
+
+    // #196: fetchReleaseChecksumsAsset fatal vs non-fatal + strict config guards + updater CLI flags
+    const mockFound = await fetchReleaseChecksumsAsset({
+      repoUrl: "https://github.com/bianchettim/cline-fast.git",
+      tag: "v0.4.0",
+      timeoutMs: 2000,
+      fetchFn: (async (url: string) => {
+        if (url.includes("/releases/tags/")) {
+          return new Response(
+            JSON.stringify({
+              assets: [{ name: "SHA256SUMS.txt", browser_download_url: "https://github.com/bianchettim/cline-fast/releases/download/v0.4.0/SHA256SUMS.txt", size: 128 }],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response("abc  package.json\n", { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+    assert.equal(mockFound.status, "found");
+
+    const mockUntrustedHost = await fetchReleaseChecksumsAsset({
+      repoUrl: "https://github.com/bianchettim/cline-fast.git",
+      tag: "v0.4.0",
+      timeoutMs: 2000,
+      fetchFn: (async () =>
+        new Response(
+          JSON.stringify({
+            assets: [{ name: "SHA256SUMS.txt", browser_download_url: "https://example.test/SHA256SUMS.txt", size: 128 }],
+          }),
+          { status: 200 },
+        )) as unknown as typeof fetch,
+    });
+    assert.deepEqual(
+      mockUntrustedHost.status === "error" ? { status: mockUntrustedHost.status, fatal: mockUntrustedHost.fatal } : null,
+      { status: "error", fatal: true },
+    );
+
+    const mock404 = await fetchReleaseChecksumsAsset({
+      repoUrl: "https://github.com/bianchettim/cline-fast.git",
+      tag: "v0.4.0",
+      timeoutMs: 2000,
+      fetchFn: (async () => new Response("Not Found", { status: 404 })) as unknown as typeof fetch,
+    });
+    assert.equal(mock404.status, "missing");
+
+    const mockApi500 = await fetchReleaseChecksumsAsset({
+      repoUrl: "https://github.com/bianchettim/cline-fast.git",
+      tag: "v0.4.0",
+      timeoutMs: 2000,
+      fetchFn: (async () => new Response("API error", { status: 500 })) as unknown as typeof fetch,
+    });
+    assert.deepEqual(
+      mockApi500.status === "error" ? { status: mockApi500.status, fatal: mockApi500.fatal } : null,
+      { status: "error", fatal: false },
+    );
+
+    const mockDownload500 = await fetchReleaseChecksumsAsset({
+      repoUrl: "https://github.com/bianchettim/cline-fast.git",
+      tag: "v0.4.0",
+      timeoutMs: 2000,
+      fetchFn: (async (url: string) => {
+        if (url.includes("/releases/tags/")) {
+          return new Response(
+            JSON.stringify({
+              assets: [{ name: "SHA256SUMS.txt", browser_download_url: "https://github.com/bianchettim/cline-fast/releases/download/v0.4.0/SHA256SUMS.txt", size: 128 }],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response("CDN error", { status: 500 });
+      }) as unknown as typeof fetch,
+    });
+    assert.deepEqual(
+      mockDownload500.status === "error" ? { status: mockDownload500.status, fatal: mockDownload500.fatal } : null,
+      { status: "error", fatal: true },
+    );
+
+    assert.equal(parseAutoUpdateMode(123), null);
+    assert.equal(parseAutoUpdateMode("notify"), "notify");
+    assert.equal(parseUpdateChannel(["main"]), null);
+    assert.equal(isValidRepoUrlFormat("--upload-pack"), false);
+    assert.equal(isValidRepoUrlFormat("https://github.com/bianchettim/cline-fast.git"), true);
+
+    const bomHome = path.join(rootTmp, "bom-cfg-home");
+    const bomCache = path.join(bomHome, ".cline", "cache", "cline-fast");
+    await fs.mkdir(bomCache, { recursive: true });
+    await fs.writeFile(
+      path.join(bomCache, "config.json"),
+      `\uFEFF${JSON.stringify({ autoUpdate: "off", checkIntervalHours: Number.NaN, repoUrl: ["bad"] })}`,
+      "utf8",
+    );
+    const bomCfg = await readUpdaterConfig({ HOME: bomHome, CLINE_FAST_CACHE_DIR: bomCache });
+    assert.equal(bomCfg.autoUpdate, "off");
+    const resolvedBom = await resolveUpdaterSettings({ HOME: bomHome, CLINE_FAST_CACHE_DIR: bomCache });
+    assert.equal(resolvedBom.mode, "off");
+    assert.match(resolvedBom.repoUrl, /^https:\/\/github\.com\/bianchettim\/cline-fast\.git$/);
+
+    const updBin = path.resolve(process.cwd(), "dist", "updater.mjs");
+    const helpRes = spawnSync(process.execPath, [updBin, "--help"], { encoding: "utf8" });
+    assert.equal(helpRes.status, 0);
+    assert.match(helpRes.stdout, /--plugin-dir/);
+
+    const badRepoCli = spawnSync(process.execPath, [updBin, "--repo=--upload-pack"], { encoding: "utf8" });
+    assert.notEqual(badRepoCli.status, 0);
+    assert.match(badRepoCli.stderr, /Invalid update repository URL/);
+
+    const badSkipCli = spawnSync(process.execPath, [updBin, "--skip-version", "--force"], { encoding: "utf8" });
+    assert.notEqual(badSkipCli.status, 0);
+    assert.match(badSkipCli.stderr, /Missing value after --skip-version/);
   });
 });

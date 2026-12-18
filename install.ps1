@@ -58,8 +58,38 @@ $__cfState = @{ ExitCode = 0 }
     return
   }
 
-  $subcommands = @("install", "mcp", "update", "config", "mcp-config", "uninstall", "status", "doctor", "-h", "--help")
-  $hasSubcmd = ($InputArgs.Length -gt 0) -and ($subcommands -contains $InputArgs[0])
+  $subcommands = @("install", "mcp", "update", "config", "mcp-config", "uninstall", "status", "doctor")
+  $valueFlags = @("--mode", "--context-profile", "--profile", "--target", "--project", "--bin-shim-dir", "--max-bytes", "--auto-update", "--interval", "--channel", "--repo", "--node-path", "--spill", "--skip-version", "--tools", "--schema-compat")
+  $hasSubcmd = $false
+  $subcmd = ""
+  $expectVal = $false
+  foreach ($arg in $InputArgs) {
+    if ($expectVal) {
+      $expectVal = $false
+      continue
+    }
+    if ($arg -ceq "--") {
+      break
+    }
+    if ($valueFlags -ccontains $arg) {
+      $expectVal = $true
+      continue
+    }
+    if ($arg -ceq "-h" -or $arg -ceq "--help") {
+      $hasSubcmd = $true
+      $subcmd = $arg
+      break
+    }
+    if ($arg.StartsWith("-")) {
+      continue
+    }
+    if ($subcommands -ccontains $arg) {
+      $hasSubcmd = $true
+      $subcmd = $arg
+      break
+    }
+    break
+  }
 
   $forwardList = New-Object 'System.Collections.Generic.List[string]'
   if (-not $hasSubcmd) {
@@ -134,7 +164,7 @@ $__cfState = @{ ExitCode = 0 }
   # Never fall back to CWD when invoked via `irm ... | iex` ($IsFile is $false).
   # Only trust a local scripts/install.mjs when running an explicit install.ps1 file
   # whose sibling package.json strictly identifies name === "cline-fast".
-  if ($IsFile -and -not [string]::IsNullOrEmpty($ScriptRoot) -and (Test-LocalClineFastRepo -Candidate $ScriptRoot)) {
+  if ($IsFile -and -not [string]::IsNullOrWhiteSpace($ScriptRoot) -and (Test-LocalClineFastRepo -Candidate $ScriptRoot)) {
     $localInstaller = Join-Path (Join-Path $ScriptRoot "scripts") "install.mjs"
     Invoke-NodeInstaller -InstallerPath $localInstaller -ForwardArgs $forwardArgs -RunState $State
     return
@@ -167,12 +197,12 @@ $__cfState = @{ ExitCode = 0 }
   } else {
     ""
   }
-  $installedInstaller = if (-not [string]::IsNullOrEmpty($defaultTarget)) {
+  $installedInstaller = if (-not [string]::IsNullOrWhiteSpace($defaultTarget)) {
     Join-Path (Join-Path $defaultTarget "scripts") "install.mjs"
   } else {
     ""
   }
-  if ($hasSubcmd -and ($InputArgs[0] -ne "install") -and (-not [string]::IsNullOrEmpty($installedInstaller)) -and (Test-Path -LiteralPath $installedInstaller -PathType Leaf)) {
+  if ($hasSubcmd -and ($subcmd -cne "install") -and (-not [string]::IsNullOrEmpty($installedInstaller)) -and (Test-Path -LiteralPath $installedInstaller -PathType Leaf)) {
     Invoke-NodeInstaller -InstallerPath $installedInstaller -ForwardArgs $forwardArgs -RunState $State
     return
   }

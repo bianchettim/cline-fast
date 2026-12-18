@@ -49,7 +49,18 @@ export interface AgentTool {
 }
 
 export interface PluginContext {
-  session?: { sessionId?: string };
+  session?: {
+    sessionId?: string;
+    parentSessionId?: string;
+    rootSessionId?: string;
+    isSubagent?: boolean;
+    conversationId?: string;
+    parentConversationId?: string;
+    rootConversationId?: string;
+  };
+  parentSessionId?: string;
+  rootSessionId?: string;
+  isSubagent?: boolean;
   client?: { name?: string; version?: string };
   workspaceInfo?: {
     rootPath?: string;
@@ -58,6 +69,33 @@ export interface PluginContext {
     latestGitCommitHash?: string;
   };
   logger?: { log?: (...args: unknown[]) => void };
+}
+
+function readNonEmptyContextId(a: unknown, b: unknown): string | null {
+  for (const v of [a, b]) {
+    if (typeof v === "string" && v.trim()) return v.trim();
+  }
+  return null;
+}
+
+/**
+ * Returns true when `PluginContext` explicitly identifies a delegated subagent session.
+ * Strictly inspects per-invocation `ctx` metadata (never ambient env) and fails safe (`false`).
+ */
+export function isSubagentPluginContext(ctx?: PluginContext): boolean {
+  if (!ctx) return false;
+  if (ctx.isSubagent === true || ctx.session?.isSubagent === true) return true;
+  const sessionId = readNonEmptyContextId(ctx.session?.conversationId, ctx.session?.sessionId);
+  if (!sessionId) return false;
+  const rootId = readNonEmptyContextId(
+    ctx.session?.rootConversationId ?? ctx.session?.rootSessionId,
+    ctx.rootSessionId,
+  );
+  const parentId = readNonEmptyContextId(
+    ctx.session?.parentConversationId ?? ctx.session?.parentSessionId,
+    ctx.parentSessionId,
+  );
+  return Boolean((rootId && sessionId !== rootId) || (parentId && sessionId !== parentId));
 }
 
 export interface PluginApi {
@@ -281,7 +319,7 @@ export function createClineFastPlugin(
         }
       }
 
-      if (enableUpdater && workspaceRoot) {
+      if (enableUpdater && workspaceRoot && !isSubagentPluginContext(ctx)) {
         try {
           const updaterSettings = await resolveUpdaterSettings(env);
           if (updaterSettings.mode !== "off") {

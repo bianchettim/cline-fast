@@ -10,6 +10,7 @@ import {
   discoverClineSessions,
   formatCompareReport,
   formatMetricsReport,
+  isReadonlyShellCommand,
 } from "../src/benchmark-core.js";
 
 describe("Cline session benchmark analyzer", () => {
@@ -286,5 +287,37 @@ describe("Cline session benchmark analyzer", () => {
     const helpRes = spawnSync(process.execPath, [benchBin, "--help"], { encoding: "utf8" });
     assert.equal(helpRes.status, 0);
     assert.match(helpRes.stdout, /--days <N>/);
+
+    // Quote/fd-aware readonly shell classifier (#191)
+    assert.equal(isReadonlyShellCommand("git status 2>&1"), true);
+    assert.equal(isReadonlyShellCommand("cat src/a.ts 2>/dev/null | head -n 5"), true);
+    assert.equal(isReadonlyShellCommand("grep -n '>' src/a.ts | wc -l"), true);
+    assert.equal(isReadonlyShellCommand("echo hi > out.txt"), false);
+    assert.equal(isReadonlyShellCommand("cat $(whoami)"), false);
+    assert.equal(isReadonlyShellCommand("git checkout main"), false);
+    assert.equal(isReadonlyShellCommand("ls && rm -rf /tmp/x"), false);
+
+    // CLI compare filter forwarding (--days), analyze -- separator, and mismatched flag rejection
+    const cmpRes = spawnSync(
+      process.execPath,
+      [benchBin, "compare", "--before", beforeSessDir, "--after", afterSessDir, "--days", "3650", "--json"],
+      { encoding: "utf8" },
+    );
+    assert.equal(cmpRes.status, 0, cmpRes.stderr);
+
+    const dashDashRes = spawnSync(
+      process.execPath,
+      [benchBin, "analyze", "--json", "--", beforeSessDir],
+      { encoding: "utf8" },
+    );
+    assert.equal(dashDashRes.status, 0, dashDashRes.stderr);
+    assert.equal(JSON.parse(dashDashRes.stdout).sessions, 1);
+
+    const mismatchRes = spawnSync(
+      process.execPath,
+      [benchBin, "analyze", "--before", beforeSessDir],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(mismatchRes.status, 0);
   });
 });

@@ -303,6 +303,22 @@ describe("cline-fast --cli direct runner", () => {
         }),
         false,
       );
+
+      // Missing symbol with apostrophe triggers exit code 1 & allSectionsFailed pre-truncation honors true
+      const apoSlice = await runCliSubprocess(["slice", "--symbol", "sample.ts::o'brien"], {
+        cwd: cliB64Dir,
+      });
+      assert.equal(apoSlice.code, 1);
+      assert.match(apoSlice.stdout, /NOT FOUND/);
+
+      assert.equal(
+        shouldCliExitNonZero("read_slices", {
+          isError: false,
+          allSectionsFailed: true,
+          text: "truncated output without full symbol line",
+        }),
+        true,
+      );
     } finally {
       await fs.rm(cliB64Dir, { recursive: true, force: true });
     }

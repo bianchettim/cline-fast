@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.4.0
+
+Ported `agy-fast` v0.4.0 search, caching, snapshot, installer, security, and benchmark upgrades tailored for Cline Desktop, Cline CLI, ClineCore native plugins, and local Ollama workflows:
+
+- **Gitignore-Aware File Discovery & Workspace Caching (`gitignore.ts`, `workspace-cache.ts`, `path-suggest.ts`)**:
+  - Added a linear wildmatch `.gitignore` / `.ignore` / `.rgignore` / `.git/info/exclude` engine (including linked-worktree `gitdir`/`commondir` support) used across `batch_search`, `code-mode` `fast.listFiles`, and workspace snapshots.
+  - Added a bounded 256-entry outline LRU + 5s workspace file-index cache with automatic write-side invalidation on `apply_edits` commits (`invalidateCachesAfterWrite`).
+  - Added bounded Damerau-Levenshtein + fuzzy `ENOENT` `"Did you mean: ...?"` suggestions across `apply_edits`, `read_slices`, `batch_search`, and `smart-search` `related` lookups.
+- **Strict-Schema & Tool Ergonomics (`apply_edits`, `batch_search`, `read_slices`, `run_checks`, `cli-runner`)**:
+  - Accepted nullable/empty optional parameters emitted by strict tool-calling schemas across `apply_edits`, `batch_search`, `read_slices`, `quick_outline`, `run_checks`, and `run_script`, plus `batch_search` query-level `cwd` alias and structured `QuerySchemaError` reporting (`isError: true`).
+  - Improved `apply_edits` partial-commit summaries (`appliedPaths` compact fallback when truncated), `quick_outline`/`read_slices` `allSectionsFailed` pre-truncation exit-code handling and apostrophe symbol messages in `--cli`, and C/C++ preprocessor `#define` scoping in `smart-search`.
+  - Added failure-first `run_checks` overflow formatting in `full` mode (collapsing passing checks when failures also exist and reserving 60% budget for failures), plus Windows direct single-quoted inline script execution and `cmd.exe` single-quote diagnostics.
+- **Workspace Snapshot & Plugin Hardening (`snapshot.ts`, `cline-plugin.ts`, `mcp-server-core.ts`)**:
+  - Added `.gitignore` filtering to snapshot tree/manifest scans, JSONC `tsconfig.json` `paths` + `package.json`/`pnpm-workspace.yaml` `workspaces` discovery (`Workspaces:` / `Paths:`), negative workspace glob exclusions, and `realpath` symlink loop/escape guards.
+  - Isolated subagent `PluginContext` sessions from launching duplicate background updater checks (`isSubagentPluginContext`) and reset MCP `defaultCwd` when `roots/list` returns empty roots.
+- **Installer Node Pinning, PowerShell Shims & Fail-Closed Updater (`scripts/install.mjs`, `install.sh`, `install.ps1`, `updater`)**:
+  - Added `--node-path auto|node|<path>` (and `CLINE_FAST_NODE_PATH`, requiring Node.js `>= 22`) to pin absolute Node executables in MCP settings for GUI environments without shell `PATH`.
+  - Added Windows PowerShell `.ps1` companion bin shims alongside `.cmd` when `ExecutionPolicy` permits (or via `CLINE_FAST_BIN_SHIM_PS1`), plus leading-flag subcommand parity and `CLINE_FAST_REPO` validation in `install.sh` / `install.ps1`.
+  - Enforced fail-closed `SHA256SUMS.txt` verification whenever a GitHub release publishes checksums, hardened updater config/CLI parsing (`--help`, `--flag=value`, BOM stripping, strict type guards), and upgraded `benchmark.mjs` with a quote/fd-redirection-aware read-only shell classifier (`isReadonlyShellCommand`) and `compare` filter forwarding.
+
 ## v0.3.5
 
 Ported `agy-fast` v0.3.5 core search, outline, check-runner, encoding, and CLI ergonomics features, aligned release version to `0.3.5`, and separated `--profile` (tool presets) from `--context-profile` (budget presets):

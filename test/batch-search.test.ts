@@ -9,6 +9,7 @@ import {
   tokenizeArgs,
   validateReadonlyGitArgs,
 } from "../src/tools/batch-search.js";
+import { inferCwdFromAllAbsoluteToolArgs } from "../src/utils/mcp-cwd.js";
 import { globToRegExp, resolvePath, walkFiles } from "../src/utils/fs-utils.js";
 
 describe("batch_search", () => {
@@ -1645,7 +1646,7 @@ describe("batch_search", () => {
     const badQueryRes = await runBatchSearch({
       queries: [{ type: "unknown" as never, pattern: "foo" }],
     });
-    assert.equal(badQueryRes.isError, false);
+    assert.equal(badQueryRes.isError, true);
     assert.match(badQueryRes.text, /Example: \{"queries":/);
   });
 
@@ -1772,6 +1773,90 @@ describe("batch_search", () => {
       assert.equal(gitRes.isError, false);
       assert.match(gitRes.text, /src\/auth\.ts/);
       assert.match(gitRes.text, /\b1\b/);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("normalizes strict-schema null/empty optional query fields, query cwd alias, QuerySchemaError isError, and C #define vs #include", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cline-fast-v040-search-"));
+    try {
+      await fs.mkdir(path.join(dir, "sub"), { recursive: true });
+      await fs.writeFile(path.join(dir, "sub", "hello.ts"), "export const STRICT_OK = 42;\n", "utf8");
+      await fs.writeFile(
+        path.join(dir, "macro.c"),
+        [
+          "#include <stdio.h>",
+          "#define MY_MACRO(x) ((x) + 1)",
+          "int compute(int v) {",
+          "  int res = MY_MACRO(v);",
+          "  return res;",
+          "}",
+        ].join("\n"),
+        "utf8",
+      );
+
+      // Query-level cwd inference when top-level cwd is omitted
+      assert.equal(
+        inferCwdFromAllAbsoluteToolArgs("batch_search", {
+          queries: [{ type: "text", pattern: "STRICT_OK", cwd: path.join(dir, "sub") }],
+        }),
+        path.join(dir, "sub"),
+      );
+
+      // Strict-schema null/empty optional fields + query.cwd alias
+      const strictRes = await runBatchSearch(
+        {
+          cwd: dir,
+          maxChars: null as unknown as number,
+          queries: [
+            {
+              type: "text",
+              pattern: "STRICT_OK",
+              cwd: "sub",
+              path: "" as unknown as string,
+              glob: null as unknown as string,
+              fileType: null as unknown as string,
+              outputMode: null as unknown as "content",
+              sortBy: null as unknown as "path",
+              contextLines: null as unknown as number,
+              maxResults: null as unknown as number,
+              caseSensitive: null as unknown as boolean,
+              multiline: null as unknown as boolean,
+              enclosing: null as unknown as boolean,
+            } as unknown as never,
+          ],
+        },
+        { forceNodeFallback: true },
+      );
+      assert.equal(strictRes.isError, false, strictRes.text);
+      assert.match(strictRes.text, /STRICT_OK = 42/);
+
+      // Mixed valid + schema-error query keeps isError: false, while all-schema-error sets isError: true
+      const mixedErr = await runBatchSearch({
+        cwd: dir,
+        queries: [
+          { type: "unknown" as never, pattern: "x" },
+          { type: "text", pattern: "STRICT_OK" },
+        ],
+      });
+      assert.equal(mixedErr.isError, false);
+      assert.match(mixedErr.text, /STRICT_OK/);
+
+      // C preprocessor #define scoping vs #include comment handling
+      const symMacro = await runBatchSearch(
+        {
+          cwd: dir,
+          queries: [
+            { type: "symbol", pattern: "MY_MACRO" },
+            { type: "text", pattern: "MY_MACRO(v)", enclosing: true },
+          ],
+        },
+        { forceNodeFallback: true },
+      );
+      assert.equal(symMacro.isError, false);
+      assert.match(symMacro.text, /#define MY_MACRO/);
+      assert.match(symMacro.text, /\[function compute L3-L6\]/);
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }

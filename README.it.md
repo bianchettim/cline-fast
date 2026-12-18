@@ -99,11 +99,11 @@ node scripts/install.mjs config --reset            # ripristina preferenze salva
 
 ## I 5 Tool
 
-1. **`batch_search`** — Esegue fino a **20 query miste** (`text`, `regex`, `symbol`, `related`, `glob`, `fuzzy`, `git` in sola lettura) in parallelo con una sola chiamata (`enclosing: true`, `contextLines <= 20`, esclusione automatica di lockfile/minificati e spill-on-overflow automatico quando i risultati superano `maxBytes`).
-2. **`quick_outline`** — Mappa gli intervalli `[startLine, endLine]` o le sole firme (`mode: "skeleton"`) fino a **40 file** (TS/JS, Vue/Svelte/HTML, CSS/SCSS, Python, Go, Rust, Java/Kotlin/C#/C/C++, Ruby, PHP, Bash, SQL, Dockerfile, Terraform/HCL, GraphQL, Protobuf, Prisma, GDScript, Markdown, JSON/YAML/TOML) prima di letture mirate `read_files(start_line, end_line)`.
-3. **`read_slices`** — Combina outline dei simboli, shorthand `symbols` (`"src/app.ts::fn"`) e piccoli intervalli di righe mirati (`lineRanges: ["src/app.ts:1-60"]`).
-4. **`apply_edits`** — Modifiche atomiche multi-hunk e multi-file (fino a **50 file**), auto-recovery sicuro per drift univoci `<=50` righe, output compatto `diff: true` a `+-2` righe, `bestEffort: true` opzionale per commit per singolo file e `verify` inline con context hydration e spill-on-overflow automatico.
-5. **`run_checks`** — Esegue fino a **12 comandi** build/lint/test in parallelo (`CI=1` di default, `failFast: true` opzionale) con output `compact` (default, fallimenti compressi head-tail) o `full`, suggerimenti watch-mode / exit-0 e spill-on-overflow automatico (footer `Full output saved:` in `~/.cline/cache/cline-fast/spills/`, disattivabile con `config --spill off` o `CLINE_FAST_SPILL=0`).
+1. **`batch_search`** — Esegue fino a **20 query miste** (`text`, `regex`, `symbol`, `related`, `glob`, `fuzzy`, `git` in sola lettura) in parallelo con una sola chiamata (scoperta `.gitignore`/`.ignore`/`.rgignore`-aware, `enclosing: true`, `contextLines <= 20`, esclusione automatica di lockfile/minificati, suggerimenti `ENOENT` e spill-on-overflow automatico quando i risultati superano `maxBytes`).
+2. **`quick_outline`** — Mappa gli intervalli `[startLine, endLine]` o le sole firme (`mode: "skeleton"`) fino a **40 file** (cache LRU da 256 voci invalidata alla scrittura; TS/JS, Vue/Svelte/HTML, CSS/SCSS, Python, Go, Rust, Java/Kotlin/C#/C/C++, Ruby, PHP, Bash, SQL, Dockerfile, Terraform/HCL, GraphQL, Protobuf, Prisma, GDScript, Markdown, JSON/YAML/TOML) prima di letture mirate `read_files(start_line, end_line)`.
+3. **`read_slices`** — Combina outline dei simboli, shorthand `symbols` (`"src/app.ts::fn"`), suggerimenti `ENOENT` e piccoli intervalli di righe mirati (`lineRanges: ["src/app.ts:1-60"]`).
+4. **`apply_edits`** — Modifiche atomiche multi-hunk e multi-file (fino a **50 file**), auto-recovery sicuro per drift univoci `<=50` righe, output compatto `diff: true` a `+-2` righe, `bestEffort: true` opzionale per commit per singolo file, suggerimenti `ENOENT`, invalidazione cache alla scrittura e `verify` inline con context hydration e spill-on-overflow automatico.
+5. **`run_checks`** — Esegue fino a **12 comandi** build/lint/test in parallelo (`CI=1` di default, `failFast: true` opzionale) con output `compact` (default, fallimenti compressi head-tail) o `full` failure-first, suggerimenti watch-mode / exit-0 e spill-on-overflow automatico (footer `Full output saved:` in `~/.cline/cache/cline-fast/spills/`, disattivabile con `config --spill off` o `CLINE_FAST_SPILL=0`).
 
 Per script e subagent, qualsiasi tool è invocabile direttamente via `--cli` (con supporto a `--json`, `--json-b64`, `--file`/`--from-file <path>`, `--stdin`, `edit --path/--old/--new`, `--skeleton`, `--symbol`, `--fail-fast`, `--diff` su `edit` e `--bin-shim` per esporre `cline-fast` e `cline-fast-mcp` su `PATH`):
 
@@ -162,8 +162,9 @@ Traccia `turns / 10 actions`, `singleToolRatio`, fattore di batching, **hit rate
 
 ```bash
 node scripts/install.mjs doctor
-node scripts/install.mjs install --bin-shim   # opzionale: espone `cline-fast` e `cline-fast-mcp` su PATH
-node scripts/install.mjs update --check       # `CLINE_FAST_REQUIRE_CHECKSUMS=1` impone verifica SHA256SUMS.txt
+node scripts/install.mjs install --bin-shim        # opzionale: espone `cline-fast` e `cline-fast-mcp` su PATH (`.cmd` + `.ps1` su Windows se consentito)
+node scripts/install.mjs config --node-path auto   # fissa Node.js >=22 in MCP config per host GUI (`CLINE_FAST_NODE_PATH`)
+node scripts/install.mjs update --check            # verifica fail-closed di SHA256SUMS.txt se presente (`CLINE_FAST_REQUIRE_CHECKSUMS=1` per imporla sempre)
 node scripts/install.mjs uninstall
 ```
 

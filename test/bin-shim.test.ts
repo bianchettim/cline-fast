@@ -37,6 +37,9 @@ interface ShimHelpers {
   };
   renderPosixShimWrapper: (targetScriptPath: string) => string;
   renderWindowsCmdShim: (targetScriptPath: string) => string;
+  renderWindowsPs1Shim: (targetScriptPath: string, nodeExecutable?: string | null) => string;
+  isPowerShellExecutionPolicyPermissive: (policy: unknown) => boolean;
+  shouldWriteWindowsPs1Shim: (env?: NodeJS.ProcessEnv, platform?: NodeJS.Platform) => boolean;
   writeFileAtomically: (
     filePath: string,
     content: string,
@@ -647,5 +650,38 @@ describe("installer --bin-shim", () => {
       assert.notEqual(res.status, 0);
       assert.match(res.stderr, /only supported with install, update, status, doctor, and uninstall/);
     }
+  });
+
+  it("renders and parses Windows .ps1 companion shims and checks ExecutionPolicy & override", () => {
+    const asciiTarget = "C:\\Users\\Alice\\.cline\\plugins\\cline-fast\\scripts\\install.mjs";
+    const cjkTarget = "C:\\Users\\测试\\.cline\\plugins\\cline-fast\\dist\\mcp-server.mjs";
+    const nodeExe = "C:\\Program Files\\nodejs\\node.exe";
+
+    const barePs1 = helpers.renderWindowsPs1Shim(asciiTarget);
+    assert.match(barePs1, /# cline-fast-bin-shim/);
+    assert.match(barePs1, /\$nodeBin = 'node'/);
+    assert.deepEqual(helpers.parseShimWrapper(barePs1), {
+      hasMarker: true,
+      targetPath: asciiTarget,
+    });
+
+    const pinnedPs1 = helpers.renderWindowsPs1Shim(cjkTarget, nodeExe);
+    assert.match(pinnedPs1, /\$nodeBin = 'C:\\Program Files\\nodejs\\node\.exe'/);
+    assert.match(pinnedPs1, /Test-Path -LiteralPath \$nodeBin/);
+    assert.deepEqual(helpers.parseShimWrapper(pinnedPs1), {
+      hasMarker: true,
+      targetPath: cjkTarget,
+    });
+
+    assert.equal(helpers.isPowerShellExecutionPolicyPermissive("RemoteSigned"), true);
+    assert.equal(helpers.isPowerShellExecutionPolicyPermissive("Unrestricted"), true);
+    assert.equal(helpers.isPowerShellExecutionPolicyPermissive("Bypass"), true);
+    assert.equal(helpers.isPowerShellExecutionPolicyPermissive("Restricted"), false);
+    assert.equal(helpers.isPowerShellExecutionPolicyPermissive("AllSigned"), false);
+    assert.equal(helpers.isPowerShellExecutionPolicyPermissive(""), false);
+
+    assert.equal(helpers.shouldWriteWindowsPs1Shim({ CLINE_FAST_BIN_SHIM_PS1: "1" }, "win32"), true);
+    assert.equal(helpers.shouldWriteWindowsPs1Shim({ CLINE_FAST_BIN_SHIM_PS1: "0" }, "win32"), false);
+    assert.equal(helpers.shouldWriteWindowsPs1Shim({}, "linux"), false);
   });
 });

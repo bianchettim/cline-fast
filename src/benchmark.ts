@@ -59,7 +59,7 @@ function parseTimeOption(
   endOfDayIfDateOnly: boolean,
   nowMs: number,
 ): number {
-  if (raw === undefined || (!fromEquals && raw.startsWith("--"))) {
+  if (raw === undefined || (!fromEquals && raw.startsWith("-"))) {
     throw new Error(
       `${flagName} requires a value (ISO-8601 date/timestamp or relative window like 7d, 24h, today, yesterday)`,
     );
@@ -88,7 +88,7 @@ function takeValueFlag(
     };
   }
   const next = args[index + 1];
-  if (next === undefined || next.startsWith("--")) {
+  if (next === undefined || next.startsWith("-")) {
     throw new Error(`Missing value after ${flagName}`);
   }
   return { value: next, nextIndex: index + 1, fromEquals: false };
@@ -118,18 +118,23 @@ async function main(): Promise<void> {
   let dataDir: string | undefined;
   const positionals: string[] = [];
   const nowMs = Date.now();
+  let afterDoubleDash = false;
 
   for (let i = 1; i < args.length; i++) {
     const a = args[i]!;
-    if (a === "--local") {
+    if (!afterDoubleDash && a === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && a === "--local") {
       local = true;
-    } else if (a === "--split-usage") {
+    } else if (!afterDoubleDash && a === "--split-usage") {
       splitUsage = true;
-    } else if (a === "--split-code-mode") {
+    } else if (!afterDoubleDash && a === "--split-code-mode") {
       splitCodeMode = true;
-    } else if (a === "--json") {
+    } else if (!afterDoubleDash && a === "--json") {
       json = true;
-    } else if (a === "--recent" || a.startsWith("--recent=")) {
+    } else if (!afterDoubleDash && (a === "--recent" || a.startsWith("--recent="))) {
       const taken = takeValueFlag(args, i, "--recent");
       const parsed = parsePositiveInt(taken.value);
       if (parsed === null) {
@@ -137,20 +142,20 @@ async function main(): Promise<void> {
       }
       recent = parsed;
       i = taken.nextIndex;
-    } else if (a === "--since" || a.startsWith("--since=")) {
+    } else if (!afterDoubleDash && (a === "--since" || a.startsWith("--since="))) {
       const fromEquals = a.startsWith("--since=");
       const nextIdx = fromEquals ? i : i + 1;
       const raw = fromEquals ? a.slice("--since=".length) : args[nextIdx];
       sinceMs = parseTimeOption("--since", raw, fromEquals, false, nowMs);
       hasSince = true;
       i = nextIdx;
-    } else if (a === "--until" || a.startsWith("--until=")) {
+    } else if (!afterDoubleDash && (a === "--until" || a.startsWith("--until="))) {
       const fromEquals = a.startsWith("--until=");
       const nextIdx = fromEquals ? i : i + 1;
       const raw = fromEquals ? a.slice("--until=".length) : args[nextIdx];
       untilMs = parseTimeOption("--until", raw, fromEquals, true, nowMs);
       i = nextIdx;
-    } else if (a === "--days" || a.startsWith("--days=")) {
+    } else if (!afterDoubleDash && (a === "--days" || a.startsWith("--days="))) {
       const fromEquals = a.startsWith("--days=");
       const nextIdx = fromEquals ? i : i + 1;
       const raw = fromEquals ? a.slice("--days=".length) : args[nextIdx];
@@ -161,29 +166,29 @@ async function main(): Promise<void> {
       days = parsed;
       hasDays = true;
       i = nextIdx;
-    } else if (a === "--model" || a.startsWith("--model=")) {
+    } else if (!afterDoubleDash && (a === "--model" || a.startsWith("--model="))) {
       const taken = takeValueFlag(args, i, "--model");
       modelFilter = taken.value;
       i = taken.nextIndex;
-    } else if (a === "--before" || a.startsWith("--before=")) {
+    } else if (!afterDoubleDash && (a === "--before" || a.startsWith("--before="))) {
       const taken = takeValueFlag(args, i, "--before");
       beforePath = taken.value;
       i = taken.nextIndex;
-    } else if (a === "--after" || a.startsWith("--after=")) {
+    } else if (!afterDoubleDash && (a === "--after" || a.startsWith("--after="))) {
       const taken = takeValueFlag(args, i, "--after");
       afterPath = taken.value;
       i = taken.nextIndex;
-    } else if (a === "--data-dir" || a.startsWith("--data-dir=")) {
+    } else if (!afterDoubleDash && (a === "--data-dir" || a.startsWith("--data-dir="))) {
       const taken = takeValueFlag(args, i, "--data-dir");
       if (hasUnsafeControlChars(taken.value)) {
         throw new Error("--data-dir contains invalid control characters");
       }
       dataDir = taken.value;
       i = taken.nextIndex;
-    } else if (a === "-h" || a === "--help") {
+    } else if (!afterDoubleDash && (a === "-h" || a === "--help")) {
       printHelp();
       return;
-    } else if (a.startsWith("-")) {
+    } else if (!afterDoubleDash && a.startsWith("-")) {
       throw new Error(`Unknown option: ${a}`);
     } else {
       positionals.push(a);
@@ -210,6 +215,9 @@ async function main(): Promise<void> {
   const hooksLogPath = path.join(getClineDataDir(effectiveEnv), "logs", "hooks.jsonl");
 
   if (cmd === "analyze") {
+    if (beforePath || afterPath) {
+      throw new Error("--before and --after are only supported with 'compare'.");
+    }
     if (!local && positionals.length === 0) {
       throw new Error("Pass --local or one or more session directories/message files.");
     }
@@ -279,13 +287,23 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "compare") {
+    if (local || splitUsage || splitCodeMode || positionals.length > 0) {
+      throw new Error("compare only accepts --before <path> and --after <path> (plus time/model filters and --json).");
+    }
     if (!beforePath || !afterPath) {
       throw new Error("compare requires both --before <path> and --after <path>");
     }
     await assertPathsExist([beforePath, afterPath]);
+    const compareOpts = {
+      recent,
+      sinceMs: effectiveSinceMs,
+      untilMs,
+      modelFilter,
+      hooksLogPath,
+    };
     const [beforeRes, afterRes] = await Promise.all([
-      analyzeClineSessions([beforePath], { hooksLogPath }),
-      analyzeClineSessions([afterPath], { hooksLogPath }),
+      analyzeClineSessions([beforePath], compareOpts),
+      analyzeClineSessions([afterPath], compareOpts),
     ]);
     if (json) {
       process.stdout.write(

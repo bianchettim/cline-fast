@@ -38,9 +38,11 @@ for (const file of entries) {
 const envConcurrency = Number.parseInt(process.env.CLINE_FAST_TEST_CONCURRENCY ?? "", 10);
 const concurrencyArgs = Number.isInteger(envConcurrency) && envConcurrency > 0
   ? [`--test-concurrency=${envConcurrency}`]
-  : !process.env.CI && process.platform === "win32"
-    ? ["--test-concurrency=2"]
-    : [];
+  : os.availableParallelism() <= 4
+    ? ["--test-concurrency=1"]
+    : !process.env.CI && process.platform === "win32"
+      ? ["--test-concurrency=2"]
+      : [];
 
 const testArgs = ["--test", ...concurrencyArgs, ...outFiles];
 
@@ -84,8 +86,8 @@ try {
   });
   status = res.status ?? 1;
 } finally {
+  await fs.rm(tmpDir, { recursive: true, force: true });
   await fs.rm(testHome, { recursive: true, force: true });
 }
 
-await fs.rm(tmpDir, { recursive: true, force: true });
 process.exit(status);

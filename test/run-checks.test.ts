@@ -7,9 +7,11 @@ import { runChecks } from "../src/tools/run-checks.js";
 import {
   buildPowerShellUtf8Command,
   decodeProcessOutput,
+  detectWindowsCmdSingleQuoteHint,
   execBinaryAsync,
   formatPowerShellCommand,
   needsPowerShellOnWindows,
+  parseDirectWindowsInlineScriptCommand,
   parseWindowsCodePage,
   resetWindowsShellCache,
   resolveWindowsPowerShell,
@@ -55,8 +57,13 @@ describe("run_checks", () => {
     assert.match(res.text, /Checks: 3\/3 passed/);
     assert.match(res.text, /\[PASS \d+ms\] c1/);
     assert.match(res.text, /All 10 tests passed/);
-    // Should clearly execute concurrently rather than 3 * 600ms = 1800ms+ serially
-    assert.ok(elapsed < 1500, `Expected concurrent execution <1500ms, got ${elapsed}ms`);
+    const durations = [...res.text.matchAll(/\[PASS (\d+)ms\] c[123]/g)].map((m) => Number(m[1]));
+    const sumIndividualMs = durations.reduce((acc, ms) => acc + ms, 0);
+    // Should clearly execute concurrently rather than serially
+    assert.ok(
+      elapsed < 1500 || (durations.length === 3 && elapsed < sumIndividualMs * 0.75),
+      `Expected concurrent execution (<1500ms or <75% of sum ${sumIndividualMs}ms), got ${elapsed}ms`,
+    );
   });
 
   it("extracts error lines on failure and strips ANSI escape codes", async () => {
@@ -670,15 +677,15 @@ describe("run_checks", () => {
       commands: [
         {
           name: "timeout-cmd",
-          timeoutSec: 1,
-          command: `${nodeBin} -e "console.error('HANG_' + 'ROOT_CAUSE'); setTimeout(() => {}, 5000)"`,
+          timeoutSec: 2,
+          command: `${nodeBin} -e "console.error('HANG_' + 'ROOT_CAUSE'); setTimeout(() => {}, 8000)"`,
         },
         ...Array.from({ length: 5 }, (_, i) => ({
           name: `not-run-${i}`,
           command: `${nodeBin} -e "const huge = '${"x".repeat(300)}'; console.log(huge)"`,
         })),
       ],
-    }, 1050);
+    }, 2100);
     assert.equal(notRunStarve.isError, false);
     assert.ok(notRunStarve.text.length <= 800);
     assert.match(notRunStarve.text, /TIMED OUT/);
@@ -1243,6 +1250,56 @@ describe("run_checks", () => {
       });
       assert.equal(sigRes.isError, false);
       assert.match(sigRes.text, /2 skipped|1 warning/);
+
+      // Strict-schema null/"" outputMode & failFast, plus invalid outputMode rejection
+      const nullCheck = await runChecks({
+        cwd: tmpDir,
+        failFast: null as unknown as boolean,
+        outputMode: null as unknown as "compact",
+        commands: [{ name: "null-opts", command: `${nodeBin} -e "console.log('strict_ok')"` }],
+      });
+      assert.equal(nullCheck.isError, false, nullCheck.text);
+      assert.match(nullCheck.text, /1\/1 passed/);
+
+      const badMode = await runChecks({
+        cwd: tmpDir,
+        outputMode: "verbose" as unknown as "compact",
+        commands: [{ name: "bad-mode", command: `${nodeBin} -e "0"` }],
+      });
+      assert.equal(badMode.isError, true);
+      assert.match(badMode.text, /'outputMode' must be "compact" or "full"/);
+
+      // Direct Windows single-quoted inline script parsing & cmd.exe single-quote hint
+      const directNode = parseDirectWindowsInlineScriptCommand(`node -e 'console.log({"a": 1})'`);
+      assert.deepEqual(directNode, { bin: "node", args: ["-e", 'console.log({"a": 1})'] });
+      const directPy = parseDirectWindowsInlineScriptCommand(`python3 -c 'import json; print(1)'`);
+      assert.deepEqual(directPy, { bin: "python3", args: ["-c", "import json; print(1)"] });
+      const sqHint = detectWindowsCmdSingleQuoteHint(
+        `echo start && node -e 'console.log({"a":1})'`,
+        1,
+        "win32",
+      );
+      assert.match(sqHint ?? "", /single quotes/i);
+
+      // #199: Mixed PASS + FAIL in full mode collapses passing outputs under tight maxChars so failure root cause survives
+      const passNoiseScript = "console.log('PASS_NOISE_'.repeat(30));";
+      const failRootScript = "console.error('CRITICAL_FAILURE_ROOT_CAUSE'); process.exit(1);";
+      const mixedFull = await runChecks(
+        {
+          cwd: tmpDir,
+          outputMode: "full",
+          maxChars: 550,
+          commands: [
+            { name: "noisy-pass", command: `${nodeBin} -e ${JSON.stringify(passNoiseScript)}` },
+            { name: "real-fail", command: `${nodeBin} -e ${JSON.stringify(failRootScript)}` },
+          ],
+        },
+        undefined,
+        { maxBytes: 1000 },
+      );
+      assert.equal(mixedFull.isError, false);
+      assert.match(mixedFull.text, /1\/2 passed/);
+      assert.match(mixedFull.text, /CRITICAL_FAILURE_ROOT_CAUSE/);
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }

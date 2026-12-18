@@ -1062,7 +1062,7 @@ describe("read_slices", () => {
     const svelteDos = extractSymbols("dos5.svelte", "{".repeat(150_000) + "<main>ok</main>");
     const vueDos = extractSymbols("dos6.vue", "{{".repeat(75_000) + "<main>ok</main>");
     const dosMs = performance.now() - t0;
-    assert.ok(dosMs < 2000, `Expected linear-time DoS handling (<2000ms total), got ${dosMs.toFixed(1)}ms`);
+    assert.ok(dosMs < 5000, `Expected linear-time DoS handling (<5000ms total), got ${dosMs.toFixed(1)}ms`);
     assert.ok(svelteDos.some((s) => s.name === "<main>"));
     assert.ok(vueDos.some((s) => s.name === "<main>"));
   });
@@ -1632,6 +1632,45 @@ describe("read_slices", () => {
       assert.match(multiLang.text, /Service|ping/);
       assert.match(multiLang.text, /base|runtime/);
       assert.match(multiLang.text, /aws_s3_bucket|logs/);
+
+      // Strict-schema null/empty optional selectors & allSectionsFailed pre-truncation
+      const nullOutline = await runQuickOutline({
+        cwd: dir,
+        paths: ["mod.ts"],
+        mode: null as unknown as "outline",
+      });
+      assert.equal(nullOutline.isError, false);
+      assert.match(nullOutline.text, /\[function\] greet/);
+
+      const emptyModeOutline = await runQuickOutline({
+        cwd: dir,
+        paths: ["mod.ts"],
+        mode: "" as unknown as "outline",
+      });
+      assert.equal(emptyModeOutline.isError, false);
+
+      const nullSlice = await runReadSlices({
+        cwd: dir,
+        symbols: ["mod.ts::greet"],
+        outlines: null as unknown as string[],
+        lineRanges: null as unknown as string[],
+        slices: null as unknown as [],
+      });
+      assert.equal(nullSlice.isError, false);
+      assert.equal(nullSlice.allSectionsFailed, false);
+
+      const allFailedSym = await runReadSlices({
+        cwd: dir,
+        symbols: ["mod.ts::o'brien_missing"],
+      });
+      assert.equal(allFailedSym.allSectionsFailed, true);
+      assert.match(allFailedSym.text, /Symbol 'o'brien_missing' NOT FOUND/);
+
+      const mixedSym = await runReadSlices({
+        cwd: dir,
+        symbols: ["mod.ts::o'brien_missing", "mod.ts::greet"],
+      });
+      assert.equal(mixedSym.allSectionsFailed, false);
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }

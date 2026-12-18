@@ -2796,4 +2796,54 @@ describe("apply_edits", () => {
       }
     }
   });
+
+  it("handles strict-schema null fields, create='' with hunks, and compact appliedPaths on partial commits", async () => {
+    const strictFile = path.join(tmpDir, "strict-nulls.ts");
+    await fs.writeFile(strictFile, "export const x = 1;\n", "utf8");
+
+    const nullRes = await runApplyEdits({
+      cwd: tmpDir,
+      dryRun: null as unknown as boolean,
+      diff: null as unknown as boolean,
+      bestEffort: null as unknown as boolean,
+      verify: null as unknown as string,
+      edits: [
+        {
+          path: "strict-nulls.ts",
+          create: "",
+          overwrite: null as unknown as boolean,
+          hunks: [{ target: "x = 1", replacement: "x = 2", startLine: null as unknown as number, endLine: null as unknown as number, replaceAll: null as unknown as boolean }],
+        },
+      ],
+    });
+    assert.equal(nullRes.isError, false, nullRes.text);
+    assert.equal(await fs.readFile(strictFile, "utf8"), "export const x = 2;\n");
+
+    // bestEffort partial commit under tight maxBytes falls back to compact comma-separated appliedPaths
+    const goodA = `g-a-${"x".repeat(48)}.ts`;
+    const goodB = `g-b-${"y".repeat(48)}.ts`;
+    await fs.writeFile(path.join(tmpDir, goodA), "export const a = 1;\n", "utf8");
+    await fs.writeFile(path.join(tmpDir, goodB), "export const b = 1;\n", "utf8");
+    const badEdits: FileEdit[] = [];
+    for (let i = 1; i <= 5; i++) {
+      const bf = `missing-file-${i}-${"z".repeat(90)}.ts`;
+      await fs.writeFile(path.join(tmpDir, bf), "export const nope = 1;\n", "utf8");
+      badEdits.push({ path: bf, hunks: [{ target: "MISSING_TARGET", replacement: "ok = 1" }] });
+    }
+    const partialRes = await runApplyEdits(
+      {
+        cwd: tmpDir,
+        bestEffort: true,
+        edits: [
+          { path: goodA, hunks: [{ target: "a = 1", replacement: "a = 10" }] },
+          { path: goodB, hunks: [{ target: "b = 1", replacement: "b = 20" }] },
+          ...badEdits,
+        ],
+      },
+      { maxBytes: 1000 },
+    );
+    assert.equal(partialRes.isError, true);
+    assert.match(partialRes.text, /Applied paths \(skip on retry\):|Applied:/);
+    assert.ok(Buffer.byteLength(partialRes.text, "utf8") <= 1000);
+  });
 });

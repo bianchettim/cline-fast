@@ -99,13 +99,13 @@ node scripts/install.mjs config --reset            # reset saved preferences
 
 ## The 5 Tools
 
-1. **`batch_search`** — Run up to **20 mixed queries** (`text`, `regex`, `symbol`, `related`, `glob`, `fuzzy`, read-only `git`) concurrently in one call (`enclosing: true`, `contextLines <= 20`, automatic lockfile/minified exclusion, and automatic spill-on-overflow when results exceed inline `maxBytes`).
-2. **`quick_outline`** — Map `[startLine, endLine]` symbols or `mode: "skeleton"` signatures across up to **40 files** (TS/JS, Vue/Svelte/HTML, CSS/SCSS, Python, Go, Rust, Java/Kotlin/C#/C/C++, Ruby, PHP, Bash, SQL, Dockerfile, Terraform/HCL, GraphQL, Protobuf, Prisma, GDScript, Markdown, JSON/YAML/TOML) before targeted `read_files(start_line, end_line)`.
-3. **`read_slices`** — Combine symbol outlines with `symbols` shorthands (`"src/app.ts::fn"`) and targeted line ranges (`lineRanges: ["src/app.ts:1-60"]`).
-4. **`apply_edits`** — Atomic multi-hunk & multi-file edits (up to **50 files**), safe `<=50`-line unique drift auto-recovery, compact `+-2`-line `diff: true` output, optional `bestEffort: true` per-file commits, and inline `verify` with error-context hydration & spill-on-overflow.
-5. **`run_checks`** — Run up to **12 build/lint/test commands** concurrently (`CI=1` default, optional `failFast: true`) with `compact` (default, head-tail folded failures) or `full` output, watch-mode & exit-0 signal hints, and automatic spill-on-overflow (`Full output saved:` footer under `~/.cline/cache/cline-fast/spills/`, disable via `config --spill off` or `CLINE_FAST_SPILL=0`).
+1. **`batch_search`** — Run up to **20 mixed queries** (`text`, `regex`, `symbol`, `related`, `glob`, `fuzzy`, read-only `git`) concurrently in one call (`.gitignore`/`.ignore`/`.rgignore`-aware discovery, `enclosing: true`, `contextLines <= 20`, lockfile/minified exclusion, `ENOENT` did-you-mean hints, and automatic spill-on-overflow when results exceed inline `maxBytes`).
+2. **`quick_outline`** — Map `[startLine, endLine]` symbols or `mode: "skeleton"` signatures across up to **40 files** (bounded 256-entry LRU cache invalidated on writes; TS/JS, Vue/Svelte/HTML, CSS/SCSS, Python, Go, Rust, Java/Kotlin/C#/C/C++, Ruby, PHP, Bash, SQL, Dockerfile, Terraform/HCL, GraphQL, Protobuf, Prisma, GDScript, Markdown, JSON/YAML/TOML) before targeted `read_files(start_line, end_line)`.
+3. **`read_slices`** — Combine symbol outlines with `symbols` shorthands (`"src/app.ts::fn"`), `ENOENT` suggestions, and targeted line ranges (`lineRanges: ["src/app.ts:1-60"]`).
+4. **`apply_edits`** — Atomic multi-hunk & multi-file edits (up to **50 files**), safe `<=50`-line unique drift auto-recovery, compact `+-2`-line `diff: true` output, optional `bestEffort: true` per-file commits, `ENOENT` did-you-mean hints, cache invalidation on commit, and inline `verify` with error-context hydration & spill-on-overflow.
+5. **`run_checks`** — Run up to **12 build/lint/test commands** concurrently (`CI=1` default, optional `failFast: true`) with `compact` (default, head-tail folded failures) or failure-first `full` output, watch-mode & exit-0 signal hints, and automatic spill-on-overflow (`Full output saved:` footer under `~/.cline/cache/cline-fast/spills/`, disable via `config --spill off` or `CLINE_FAST_SPILL=0`).
 
-For scripts and subagents, invoke any tool directly via `--cli` (supporting inline `--json`, `--json-b64`, `--file`/`--from-file <path>`, `--stdin`, inline `edit --path/--old/--new`, `--skeleton`, `--symbol`, `--fail-fast`, `--diff` on `edit`, and `--bin-shim` to expose `cline-fast` & `cline-fast-mcp` on `PATH`):
+For scripts and subagents, invoke any tool directly via `--cli` (supporting inline `--json`, `--json-b64`, `--file`/`--from-file <path>`, `--stdin`, inline `edit --path/--old/--new`, `--skeleton`, `--symbol`, `--fail-fast`, `--diff` on `edit`, and `--bin-shim` to expose `cline-fast` & `cline-fast-mcp` on `PATH` — `.cmd` + `.ps1` on Windows when allowed by `ExecutionPolicy` or `CLINE_FAST_BIN_SHIM_PS1=1`):
 
 ```bash
 node /path/to/cline-fast/dist/mcp-server.mjs --cli --help
@@ -162,8 +162,9 @@ Tracks `turns / 10 actions`, `singleToolRatio`, batching factor, **Ollama KV-cac
 
 ```bash
 node scripts/install.mjs doctor
-node scripts/install.mjs install --bin-shim   # optional: expose `cline-fast` & `cline-fast-mcp` on PATH
-node scripts/install.mjs update --check       # `CLINE_FAST_REQUIRE_CHECKSUMS=1` enforces SHA256SUMS.txt
+node scripts/install.mjs install --bin-shim        # optional: expose `cline-fast` & `cline-fast-mcp` on PATH
+node scripts/install.mjs config --node-path auto   # pin Node.js >=22 in MCP config for GUI hosts (`CLINE_FAST_NODE_PATH`)
+node scripts/install.mjs update --check            # fail-closed SHA256SUMS.txt check when published (`CLINE_FAST_REQUIRE_CHECKSUMS=1` to require always)
 node scripts/install.mjs uninstall
 ```
 

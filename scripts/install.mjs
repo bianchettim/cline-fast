@@ -53,7 +53,11 @@ const UPDATER_CONFIG_PREFERENCE_KEYS = [
   "channel",
   "repoUrl",
   "spill",
+  "nodePath",
 ];
+const MIN_SUPPORTED_NODE_MAJOR = 22;
+const EPHEMERAL_NODE_PATH_RE = /(?:^|[\\/])fnm_multishells?(?:[_\\/]|$)/i;
+const HOMEBREW_CELLAR_NODE_RE = /^(.*)\/Cellar\/(node(?:@[^/]+)?)\/[^/]+\/bin\/node$/;
 
 const RUNTIME_FILES = [
   "package.json",
@@ -73,16 +77,21 @@ const OPTIONAL_FILES = [
   "CHANGELOG.md",
 ];
 
-function getHomeDir(env = process.env) {
-  if (process.platform === "win32") {
-    const up = env.USERPROFILE?.trim();
+function getHomeDir(env = process.env, platform = process.platform) {
+  if (platform === "win32") {
+    const up = getEnvValueCaseAware(env, "USERPROFILE", platform)?.trim();
     if (up) return up;
-    const driveHome =
-      env.HOMEDRIVE && env.HOMEPATH ? `${env.HOMEDRIVE}${env.HOMEPATH}`.trim() : "";
+    const homeDrive = getEnvValueCaseAware(env, "HOMEDRIVE", platform);
+    const homePath = getEnvValueCaseAware(env, "HOMEPATH", platform);
+    const driveHome = homeDrive && homePath ? `${homeDrive}${homePath}`.trim() : "";
     if (driveHome) return driveHome;
-    return env.HOME?.trim() || os.homedir();
+    return getEnvValueCaseAware(env, "HOME", platform)?.trim() || os.homedir();
   }
-  return env.HOME?.trim() || env.USERPROFILE?.trim() || os.homedir();
+  return (
+    getEnvValueCaseAware(env, "HOME", platform)?.trim() ||
+    getEnvValueCaseAware(env, "USERPROFILE", platform)?.trim() ||
+    os.homedir()
+  );
 }
 
 function getClineDir(env = process.env) {
@@ -233,6 +242,380 @@ function isValidRepoUrlFormat(trimmed) {
   if (/^[^@\s/:]+@[^:\s/]+:\S+$/.test(trimmed)) return true;
   if (/^(?:\/|\.\.?[\\/]|~[\\/]|[A-Za-z]:[\\/]|\\\\)/.test(trimmed)) return true;
   return false;
+}
+
+function getEnvValueCaseAware(env, key, platform = process.platform) {
+  if (env[key] !== undefined) return env[key];
+  if (platform !== "win32") return undefined;
+  const upper = key.toUpperCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toUpperCase() === upper && v !== undefined) {
+      return v;
+    }
+  }
+  return undefined;
+}
+
+function toComparePathForPlatform(p, platform = process.platform) {
+  const normalized = path.resolve(p);
+  return platform === "win32" || platform === "darwin" ? normalized.toLowerCase() : normalized;
+}
+
+function safeRealpathSync(targetPath) {
+  try {
+    return typeof fsSync.realpathSync.native === "function"
+      ? fsSync.realpathSync.native(targetPath)
+      : fsSync.realpathSync(targetPath);
+  } catch {
+    return null;
+  }
+}
+
+function parseNodePathPreference(raw, env = process.env, platform = process.platform) {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith("-") || CONTROL_CHAR_RE.test(trimmed)) {
+    return "";
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower === "auto") return "auto";
+  if (lower === "node" || lower === "bare") return "node";
+  const expanded = expandHomePrefix(trimmed, env, platform);
+  if (!expanded || CONTROL_CHAR_RE.test(expanded) || !path.isAbsolute(expanded)) {
+    return "";
+  }
+  return path.normalize(expanded);
+}
+
+function isExecutableFileSync(filePath, platform = process.platform) {
+  try {
+    const st = fsSync.statSync(filePath);
+    if (!st.isFile()) return false;
+    if (platform !== "win32") {
+      fsSync.accessSync(filePath, fsConstants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isEphemeralNodePath(candidatePath, env = process.env, platform = process.platform) {
+  const normalized = path.resolve(candidatePath);
+  if (EPHEMERAL_NODE_PATH_RE.test(normalized)) {
+    return true;
+  }
+  const cmp = toComparePathForPlatform(normalized, platform);
+  const tmpRoots = new Set();
+  const envTmp =
+    getEnvValueCaseAware(env, "TMPDIR", platform) ||
+    getEnvValueCaseAware(env, "TEMP", platform);
+  if (envTmp) {
+    tmpRoots.add(toComparePathForPlatform(envTmp, platform));
+    const realEnvTmp = safeRealpathSync(envTmp);
+    if (realEnvTmp) tmpRoots.add(toComparePathForPlatform(realEnvTmp, platform));
+  } else {
+    const osTmp = os.tmpdir();
+    if (osTmp) {
+      tmpRoots.add(toComparePathForPlatform(osTmp, platform));
+      const realTmp = safeRealpathSync(osTmp);
+      if (realTmp) tmpRoots.add(toComparePathForPlatform(realTmp, platform));
+    }
+  }
+  for (const root of tmpRoots) {
+    const prefix = root.endsWith(path.sep) ? root : `${root}${path.sep}`;
+    if (cmp.startsWith(prefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isElectronNodeProcess(env = process.env, platform = process.platform) {
+  const raw = getEnvValueCaseAware(env, "ELECTRON_RUN_AS_NODE", platform)?.trim().toLowerCase();
+  return Boolean(raw && raw !== "0" && raw !== "false");
+}
+
+function probeNodeMajorSync(binPath) {
+  try {
+    const args = ["-p", "process.versions.node"];
+    const baseOpts = {
+      encoding: "utf8",
+      timeout: 3000,
+      windowsHide: true,
+    };
+    const res =
+      process.platform === "win32" && /\.(?:cmd|bat)$/i.test(binPath)
+        ? spawnSync(
+            "cmd.exe",
+            [
+              "/d",
+              "/s",
+              "/c",
+              `"${[binPath, ...args].map((s) => `"${String(s).replace(/"/g, '""')}"`).join(" ")}"`,
+            ],
+            { ...baseOpts, windowsVerbatimArguments: true },
+          )
+        : spawnSync(binPath, args, baseOpts);
+    if (res.error || res.status !== 0) return null;
+    const match = /^v?(\d+)\.\d+\.\d+/.exec((res.stdout || "").trim());
+    if (!match) return null;
+    const major = Number.parseInt(match[1], 10);
+    return Number.isInteger(major) ? major : null;
+  } catch {
+    return null;
+  }
+}
+
+function getRawPathEntriesSync(env = process.env, platform = process.platform) {
+  const rawPath = getEnvValueCaseAware(env, "PATH", platform) || "";
+  const entries = [];
+  for (const raw of rawPath.split(path.delimiter)) {
+    let entry = raw.trim();
+    if (!entry) continue;
+    if (
+      platform === "win32" &&
+      entry.startsWith('"') &&
+      entry.endsWith('"') &&
+      entry.length >= 2
+    ) {
+      entry = entry.slice(1, -1).trim();
+    }
+    entry = expandHomePrefix(entry, env, platform);
+    if (entry && path.isAbsolute(entry)) {
+      entries.push(entry);
+    }
+  }
+  return entries;
+}
+
+function listPosixNvmNodeCandidates(home) {
+  const nvmDir = path.join(home, ".nvm", "versions", "node");
+  try {
+    const dirs = fsSync
+      .readdirSync(nvmDir, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && /^v?\d+\.\d+\.\d+$/.test(d.name))
+      .map((d) => d.name)
+      .sort((a, b) => {
+        const pa = a.replace(/^v/, "").split(".").map(Number);
+        const pb = b.replace(/^v/, "").split(".").map(Number);
+        for (let i = 0; i < 3; i++) {
+          if ((pa[i] ?? 0) !== (pb[i] ?? 0)) return (pb[i] ?? 0) - (pa[i] ?? 0);
+        }
+        return 0;
+      });
+    return dirs.map((d) => path.join(nvmDir, d, "bin", "node"));
+  } catch {
+    return [];
+  }
+}
+
+function getKnownPosixNodePaths(home) {
+  return [
+    "/opt/homebrew/bin/node",
+    "/usr/local/bin/node",
+    "/home/linuxbrew/.linuxbrew/bin/node",
+    "/opt/local/bin/node",
+    "/usr/bin/node",
+    path.join(home, ".nvm", "current", "bin", "node"),
+    path.join(home, ".local", "share", "fnm", "aliases", "default", "bin", "node"),
+    path.join(home, ".local", "bin", "node"),
+    path.join(home, ".volta", "bin", "node"),
+  ];
+}
+
+function getKnownWindowsNodePaths(env, home, platform) {
+  const out = [];
+  const nvmSym = getEnvValueCaseAware(env, "NVM_SYMLINK", platform)?.trim();
+  if (nvmSym) out.push(path.join(nvmSym, "node.exe"));
+  const progFiles = getEnvValueCaseAware(env, "ProgramFiles", platform)?.trim();
+  if (progFiles) out.push(path.join(progFiles, "nodejs", "node.exe"));
+  const progFilesX86 = getEnvValueCaseAware(env, "ProgramFiles(x86)", platform)?.trim();
+  if (progFilesX86) out.push(path.join(progFilesX86, "nodejs", "node.exe"));
+  const localAppData = getEnvValueCaseAware(env, "LOCALAPPDATA", platform)?.trim();
+  if (localAppData) out.push(path.join(localAppData, "Programs", "nodejs", "node.exe"));
+  out.push(path.join(home, "scoop", "apps", "nodejs", "current", "node.exe"));
+  out.push(path.join(home, "scoop", "apps", "nodejs-lts", "current", "node.exe"));
+  return out;
+}
+
+function resolveAutoNodeCommand({
+  env = process.env,
+  platform = process.platform,
+  execPath = process.execPath,
+  existingCommand = null,
+  probeNodeMajor = probeNodeMajorSync,
+} = {}) {
+  const home = getHomeDir(env, platform);
+  const existing =
+    typeof existingCommand === "string" && existingCommand.trim()
+      ? existingCommand.trim()
+      : null;
+
+  if (!isElectronNodeProcess(env, platform) && execPath && path.isAbsolute(execPath)) {
+    const execReal = safeRealpathSync(execPath) ?? path.resolve(execPath);
+    const execRealCmp = toComparePathForPlatform(execReal, platform);
+
+    const names = platform === "win32" ? ["node.exe"] : ["node"];
+    for (const dir of getRawPathEntriesSync(env, platform)) {
+      for (const name of names) {
+        const cand = path.join(dir, name);
+        if (isEphemeralNodePath(cand, env, platform)) continue;
+        if (!isExecutableFileSync(cand, platform)) continue;
+        const real = safeRealpathSync(cand);
+        if (real && toComparePathForPlatform(real, platform) === execRealCmp) {
+          return { command: cand, source: "path-symlink" };
+        }
+      }
+    }
+
+    if (platform !== "win32") {
+      const m = HOMEBREW_CELLAR_NODE_RE.exec(execReal.replace(/\\/g, "/"));
+      if (m) {
+        const prefix = m[1];
+        const pkg = m[2];
+        for (const cand of [
+          path.join(prefix, "bin", "node"),
+          path.join(prefix, "opt", pkg, "bin", "node"),
+        ]) {
+          if (!isExecutableFileSync(cand, platform)) continue;
+          const real = safeRealpathSync(cand);
+          if (real && toComparePathForPlatform(real, platform) === execRealCmp) {
+            return { command: cand, source: "homebrew-prefix" };
+          }
+        }
+      }
+    }
+
+    const knownPaths =
+      platform === "win32"
+        ? getKnownWindowsNodePaths(env, home, platform)
+        : getKnownPosixNodePaths(home);
+    for (const cand of knownPaths) {
+      if (!isExecutableFileSync(cand, platform)) continue;
+      const real = safeRealpathSync(cand);
+      if (real && toComparePathForPlatform(real, platform) === execRealCmp) {
+        return { command: cand, source: "known-symlink" };
+      }
+    }
+
+    if (
+      existing &&
+      path.isAbsolute(existing) &&
+      !isEphemeralNodePath(existing, env, platform) &&
+      isExecutableFileSync(existing, platform)
+    ) {
+      const existingReal = safeRealpathSync(existing);
+      if (
+        existingReal &&
+        toComparePathForPlatform(existingReal, platform) === execRealCmp
+      ) {
+        return { command: existing, source: "existing-command" };
+      }
+    }
+
+    const safeExec = isEphemeralNodePath(execPath, env, platform) ? execReal : execPath;
+    if (isExecutableFileSync(safeExec, platform)) {
+      return { command: safeExec, source: "exec-path" };
+    }
+  }
+
+  const standaloneCandidates = [];
+  if (existing && path.isAbsolute(existing) && !isEphemeralNodePath(existing, env, platform)) {
+    standaloneCandidates.push(existing);
+  }
+  const pathNames = platform === "win32" ? ["node.exe"] : ["node"];
+  for (const dir of getRawPathEntriesSync(env, platform)) {
+    for (const name of pathNames) {
+      const cand = path.join(dir, name);
+      if (!isEphemeralNodePath(cand, env, platform)) {
+        standaloneCandidates.push(cand);
+      }
+    }
+  }
+  if (platform === "win32") {
+    standaloneCandidates.push(...getKnownWindowsNodePaths(env, home, platform));
+  } else {
+    standaloneCandidates.push(...getKnownPosixNodePaths(home), ...listPosixNvmNodeCandidates(home));
+  }
+
+  const seen = new Set();
+  for (const cand of standaloneCandidates) {
+    const key = toComparePathForPlatform(cand, platform);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (!isExecutableFileSync(cand, platform)) continue;
+    const major = probeNodeMajor(cand);
+    if (major !== null && major >= MIN_SUPPORTED_NODE_MAJOR) {
+      return { command: cand, source: "electron-fallback-node" };
+    }
+  }
+
+  return { command: "node", source: "bare-fallback" };
+}
+
+function resolveNodeCommandForPlugin({
+  modeOrPath = "auto",
+  explicit = "",
+  envValue = "",
+  saved = "",
+  env = process.env,
+  platform = process.platform,
+  execPath = process.execPath,
+  existingCommand = null,
+  probeNodeMajor = probeNodeMajorSync,
+} = {}) {
+  const chosenRaw = explicit || envValue || saved || modeOrPath || "auto";
+  const mode = parseNodePathPreference(chosenRaw, env, platform) || "auto";
+  if (mode === "node") {
+    return { command: "node", source: "explicit-bare" };
+  }
+  if (mode !== "auto") {
+    if (isExecutableFileSync(mode, platform)) {
+      const execReal = !isElectronNodeProcess(env, platform) ? safeRealpathSync(execPath) : null;
+      const modeReal = safeRealpathSync(mode);
+      if (
+        execReal &&
+        modeReal &&
+        toComparePathForPlatform(execReal, platform) === toComparePathForPlatform(modeReal, platform)
+      ) {
+        return { command: mode, source: "explicit-path" };
+      }
+      const major = probeNodeMajor(mode);
+      if (major !== null && major >= MIN_SUPPORTED_NODE_MAJOR) {
+        return { command: mode, source: "explicit-path" };
+      }
+    }
+    const autoRes = resolveAutoNodeCommand({
+      env,
+      platform,
+      execPath,
+      existingCommand,
+      probeNodeMajor,
+    });
+    return { command: autoRes.command, source: "explicit-fallback-auto" };
+  }
+  return resolveAutoNodeCommand({
+    env,
+    platform,
+    execPath,
+    existingCommand,
+    probeNodeMajor,
+  });
+}
+
+function assertValidExplicitNodePath(nodePath) {
+  if (!isExecutableFileSync(nodePath)) {
+    throw new Error(
+      `Invalid value after --node-path '${nodePath}': executable file not found.`,
+    );
+  }
+  const major = probeNodeMajorSync(nodePath);
+  if (major === null || major < MIN_SUPPORTED_NODE_MAJOR) {
+    throw new Error(
+      `Invalid value after --node-path '${nodePath}': executable must be Node.js >= ${MIN_SUPPORTED_NODE_MAJOR} (found ${major === null ? "non-Node executable" : `v${major}`}).`,
+    );
+  }
 }
 
 function parseSpillFlagValue(raw) {
@@ -470,14 +853,14 @@ async function canonicalizeEntryComparePath(p) {
   return toComparePath(path.join(realParent, path.basename(resolved)));
 }
 
-function expandHomePrefix(rawPath, env = process.env) {
+function expandHomePrefix(rawPath, env = process.env, platform = process.platform) {
   const trimmed = String(rawPath || "").trim();
   if (!trimmed) return "";
-  const home = getHomeDir(env);
+  const home = getHomeDir(env, platform);
   if (trimmed === "~") return home;
   if (
     trimmed.startsWith("~/") ||
-    (process.platform === "win32" && trimmed.startsWith("~\\"))
+    (platform === "win32" && trimmed.startsWith("~\\"))
   ) {
     return path.join(home, trimmed.slice(2));
   }
@@ -516,8 +899,15 @@ async function isDirOnPath(dirPath, pathCompareSet) {
   return pathCompareSet.has(compare);
 }
 
-function getBinShimFileName(baseName) {
-  return process.platform === "win32" ? `${baseName}.cmd` : baseName;
+function getBinShimFileName(baseName, variant = "default") {
+  if (process.platform === "win32") {
+    return variant === "ps1" ? `${baseName}.ps1` : `${baseName}.cmd`;
+  }
+  return baseName;
+}
+
+function getBinShimVariants() {
+  return process.platform === "win32" ? ["cmd", "ps1"] : ["default"];
 }
 
 function escapePosixSingleQuoted(str) {
@@ -596,6 +986,168 @@ function renderWindowsCmdShim(targetScriptPath) {
   ].join("\r\n");
 }
 
+function toWindowsPs1StringExpr(str) {
+  const raw = String(str);
+  if (!/[^\x20-\x7e]/.test(raw)) {
+    return `'${raw.replace(/'/g, "''")}'`;
+  }
+  const parts = [];
+  let asciiBuf = "";
+  const flushAscii = () => {
+    if (asciiBuf) {
+      parts.push(`'${asciiBuf.replace(/'/g, "''")}'`);
+      asciiBuf = "";
+    }
+  };
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    if (code >= 0x20 && code <= 0x7e) {
+      asciiBuf += raw[i];
+    } else {
+      flushAscii();
+      parts.push(`[char]0x${code.toString(16).padStart(4, "0")}`);
+    }
+  }
+  flushAscii();
+  if (parts.length === 0) {
+    return "''";
+  }
+  if (!parts[0].startsWith("'")) {
+    parts.unshift("''");
+  }
+  return `(${parts.join(" + ")})`;
+}
+
+function decodeWindowsPs1StringExpr(expr) {
+  const trimmed = String(expr || "").trim();
+  const singleMatch = /^'((?:[^']|'')*)'$/.exec(trimmed);
+  if (singleMatch) {
+    return singleMatch[1].replace(/''/g, "'");
+  }
+  if (!trimmed.startsWith("(") || !trimmed.endsWith(")")) {
+    return null;
+  }
+  const inner = trimmed.slice(1, -1).trim();
+  const tokenRe = /'((?:[^']|'')*)'|\[char\]0x([0-9a-fA-F]{4})/g;
+  let out = "";
+  let pos = 0;
+  let matchedAny = false;
+  while (pos < inner.length) {
+    while (pos < inner.length && (inner[pos] === " " || inner[pos] === "\t")) pos++;
+    if (matchedAny) {
+      if (inner[pos] !== "+") return null;
+      pos++;
+      while (pos < inner.length && (inner[pos] === " " || inner[pos] === "\t")) pos++;
+    }
+    tokenRe.lastIndex = pos;
+    const m = tokenRe.exec(inner);
+    if (!m || m.index !== pos) return null;
+    matchedAny = true;
+    if (m[1] !== undefined) {
+      out += m[1].replace(/''/g, "'");
+    } else {
+      out += String.fromCharCode(Number.parseInt(m[2], 16));
+    }
+    pos = tokenRe.lastIndex;
+    while (pos < inner.length && (inner[pos] === " " || inner[pos] === "\t")) pos++;
+  }
+  return matchedAny ? out : null;
+}
+
+function isAbsoluteAnyPlatform(p) {
+  const s = String(p || "");
+  return path.isAbsolute(s) || /^[a-zA-Z]:[\\/]/.test(s) || s.startsWith("\\\\");
+}
+
+function renderWindowsPs1Shim(targetScriptPath, nodeExecutable = null) {
+  const raw = String(targetScriptPath);
+  if (/[\r\n\0]/.test(raw)) {
+    throw new Error(`Unsafe character in Windows PowerShell shim target path: ${raw}`);
+  }
+  const rawNode =
+    typeof nodeExecutable === "string" && nodeExecutable.trim() ? nodeExecutable.trim() : null;
+  if (rawNode && /[\r\n\0]/.test(rawNode)) {
+    throw new Error(`Unsafe character in Windows PowerShell shim node path: ${rawNode}`);
+  }
+  const pinNode = Boolean(rawNode && isAbsoluteAnyPlatform(rawNode));
+  const lines = [
+    `# ${BIN_SHIM_MARKER}`,
+    `# cline-fast-target: ${toAsciiJsonString(raw)}`,
+  ];
+  if (pinNode) {
+    lines.push(`$nodeBin = ${toWindowsPs1StringExpr(rawNode)}`);
+    lines.push("if (-not (Test-Path -LiteralPath $nodeBin)) { $nodeBin = 'node' }");
+  } else {
+    lines.push("$nodeBin = 'node'");
+  }
+  lines.push(`$target = ${toWindowsPs1StringExpr(raw)}`);
+  lines.push("if ($MyInvocation.ExpectingInput) {");
+  lines.push("  $OutputEncoding = [System.Text.UTF8Encoding]::new($false)");
+  lines.push("  $input | & $nodeBin $target @args");
+  lines.push("} else {");
+  lines.push("  & $nodeBin $target @args");
+  lines.push("}");
+  lines.push("exit $LASTEXITCODE");
+  lines.push("");
+  return lines.join("\r\n");
+}
+
+function isPowerShellExecutionPolicyPermissive(policy) {
+  const norm = String(policy || "").trim().toLowerCase();
+  return norm === "remotesigned" || norm === "unrestricted" || norm === "bypass";
+}
+
+function probeWindowsPowerShellExecutionPolicy({
+  env = process.env,
+  platform = process.platform,
+} = {}) {
+  const override = String(getEnvValueCaseAware(env, "CLINE_FAST_BIN_SHIM_PS1", platform) || "")
+    .trim()
+    .toLowerCase();
+  if (override === "1" || override === "true" || override === "on" || override === "yes") {
+    return { allowed: true, policy: "env-override", source: "env" };
+  }
+  if (override === "0" || override === "false" || override === "off" || override === "no") {
+    return { allowed: false, policy: "env-disabled", source: "env" };
+  }
+  if (platform !== "win32") {
+    return { allowed: false, policy: "non-windows", source: "platform" };
+  }
+  const systemRoot =
+    getEnvValueCaseAware(env, "SystemRoot", platform) ||
+    getEnvValueCaseAware(env, "WINDIR", platform) ||
+    "C:\\Windows";
+  const winPs = path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const psExe = fsSync.existsSync(winPs) ? winPs : "powershell.exe";
+  try {
+    const res = spawnSync(psExe, ["-NoProfile", "-Command", "Get-ExecutionPolicy"], {
+      env,
+      encoding: "utf8",
+      timeout: 3000,
+      windowsHide: true,
+    });
+    if (res.status === 0 && typeof res.stdout === "string") {
+      const policy =
+        res.stdout
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .find(Boolean) || "";
+      return {
+        allowed: isPowerShellExecutionPolicyPermissive(policy),
+        policy: policy || "unknown",
+        source: "probe",
+      };
+    }
+  } catch {
+    // Fail safe: skip .ps1 shim if policy cannot be determined
+  }
+  return { allowed: false, policy: "unknown", source: "probe-error" };
+}
+
+function shouldWriteWindowsPs1Shim(env = process.env, platform = process.platform) {
+  return probeWindowsPowerShellExecutionPolicy({ env, platform }).allowed;
+}
+
 function parseShimWrapper(content) {
   const lines = content.split(/\r?\n/).map((l) => l.trim());
   const hasMarker = lines.some(
@@ -638,6 +1190,17 @@ function parseShimWrapper(content) {
       const inner = line.slice("exec node '".length, -"' \"$@\"".length);
       return { hasMarker: true, targetPath: inner.replace(/'\\''/g, "'") };
     }
+    const psTargetMatch = /^\$target[ \t]*=[ \t]*(.+)$/.exec(line);
+    if (psTargetMatch) {
+      const decoded = decodeWindowsPs1StringExpr(psTargetMatch[1]);
+      if (decoded) {
+        return { hasMarker: true, targetPath: decoded };
+      }
+    }
+    const psInvokeMatch = /^&[ \t]+(?:\$nodeBin|node)[ \t]+'((?:[^']|'')+)'[ \t]+@args$/.exec(line);
+    if (psInvokeMatch) {
+      return { hasMarker: true, targetPath: psInvokeMatch[1].replace(/''/g, "'") };
+    }
   }
   return { hasMarker: true, targetPath: null };
 }
@@ -670,8 +1233,8 @@ async function inspectPluginDirOwnership(pluginRoot) {
   return (await isDirSafe(pluginRoot)) ? "unknown-dir" : "missing";
 }
 
-async function inspectBinShim(binDir, spec) {
-  const fileName = getBinShimFileName(spec.name);
+async function inspectBinShim(binDir, spec, variant = "default") {
+  const fileName = getBinShimFileName(spec.name, variant);
   const shimPath = path.join(binDir, fileName);
   const stat = await lstatSafe(shimPath);
   if (!stat) {
@@ -939,27 +1502,85 @@ async function installBinShims(resolvedPluginDir, opts, env = process.env) {
   const installed = [];
   const skipped = [];
   const targetPluginCompare = await canonicalizeEntryComparePath(resolvedPluginDir);
-  for (const spec of BIN_SHIM_SPECS) {
-    const targetScriptPath = path.join(resolvedPluginDir, spec.relTarget);
-    const targetStat = await statSafe(targetScriptPath);
-    if (!targetStat?.isFile()) {
-      throw new Error(`Cannot create bin shim '${spec.name}': missing ${targetScriptPath}`);
+  if (process.platform === "win32") {
+    const ps1NodeExecutable = await resolveWindowsPs1NodeExecutable(opts.nodePath || "", env);
+    const ps1Policy = probeWindowsPowerShellExecutionPolicy({ env });
+    const eligibleForPs1 = [];
+    for (const spec of BIN_SHIM_SPECS) {
+      const targetScriptPath = path.join(resolvedPluginDir, spec.relTarget);
+      const targetStat = await statSafe(targetScriptPath);
+      if (!targetStat?.isFile()) {
+        throw new Error(`Cannot create bin shim '${spec.name}': missing ${targetScriptPath}`);
+      }
+      const existingCmd = await inspectBinShim(binDir, spec, "cmd");
+      if (existingCmd.status !== "absent" && !existingCmd.owned) {
+        skipped.push(existingCmd);
+        if (!quiet) {
+          console.warn(
+            `Warning: skipped bin shim ${existingCmd.shimPath}: existing file or symlink is not managed by ${PLUGIN_NAME}.`,
+          );
+        }
+        continue;
+      }
+      await writeFileAtomicallyAsync(existingCmd.shimPath, renderWindowsCmdShim(targetScriptPath));
+      installed.push({ name: existingCmd.fileName, path: existingCmd.shimPath, mode: "cmd" });
+      eligibleForPs1.push({ spec, targetScriptPath });
     }
-    const existing = await inspectBinShim(binDir, spec);
-    if (existing.status !== "absent" && !existing.owned) {
-      skipped.push(existing);
-      if (!quiet) {
-        console.warn(
-          `Warning: skipped bin shim ${existing.shimPath}: existing file or symlink is not managed by ${PLUGIN_NAME}.`,
+    if (ps1Policy.allowed) {
+      for (const { spec, targetScriptPath } of eligibleForPs1) {
+        const existingPs1 = await inspectBinShim(binDir, spec, "ps1");
+        if (existingPs1.status !== "absent" && !existingPs1.owned) {
+          skipped.push(existingPs1);
+          if (!quiet) {
+            console.warn(
+              `Warning: skipped bin shim ${existingPs1.shimPath}: existing file or symlink is not managed by ${PLUGIN_NAME}.`,
+            );
+          }
+          continue;
+        }
+        await writeFileAtomicallyAsync(
+          existingPs1.shimPath,
+          renderWindowsPs1Shim(targetScriptPath, ps1NodeExecutable),
+        );
+        installed.push({ name: existingPs1.fileName, path: existingPs1.shimPath, mode: "ps1" });
+      }
+    } else if (eligibleForPs1.length > 0) {
+      for (const { spec } of eligibleForPs1) {
+        const existingPs1 = await inspectBinShim(binDir, spec, "ps1");
+        if (existingPs1.status !== "absent" && existingPs1.owned) {
+          try {
+            await fs.unlink(existingPs1.shimPath);
+          } catch (err) {
+            if (err?.code !== "ENOENT") {
+              throw err;
+            }
+          }
+        }
+      }
+      if (!quiet && ps1Policy.source !== "env") {
+        console.log(
+          `Note: skipped PowerShell .ps1 shim(s) because ExecutionPolicy is ${ps1Policy.policy} (run 'Set-ExecutionPolicy RemoteSigned -Scope CurrentUser' and re-run --bin-shim for safe '|'/'&' regex args in PowerShell).`,
         );
       }
-      continue;
     }
+  } else {
+    for (const spec of BIN_SHIM_SPECS) {
+      const targetScriptPath = path.join(resolvedPluginDir, spec.relTarget);
+      const targetStat = await statSafe(targetScriptPath);
+      if (!targetStat?.isFile()) {
+        throw new Error(`Cannot create bin shim '${spec.name}': missing ${targetScriptPath}`);
+      }
+      const existing = await inspectBinShim(binDir, spec);
+      if (existing.status !== "absent" && !existing.owned) {
+        skipped.push(existing);
+        if (!quiet) {
+          console.warn(
+            `Warning: skipped bin shim ${existing.shimPath}: existing file or symlink is not managed by ${PLUGIN_NAME}.`,
+          );
+        }
+        continue;
+      }
 
-    if (process.platform === "win32") {
-      await writeFileAtomicallyAsync(existing.shimPath, renderWindowsCmdShim(targetScriptPath));
-      installed.push({ name: existing.fileName, path: existing.shimPath, mode: "cmd" });
-    } else {
       if ((targetStat.mode & 0o111) === 0) {
         await fs.chmod(targetScriptPath, 0o755);
       }
@@ -1017,12 +1638,14 @@ async function collectBinShimStatuses(targetDir, binShimDir = "", env = process.
     if (!dirExists && !binShimDir) continue;
     const entries = [];
     if (dirExists) {
-      for (const spec of BIN_SHIM_SPECS) {
-        const info = await inspectBinShim(dir, spec);
-        const pluginCompare = info.pluginDir
-          ? await canonicalizeEntryComparePath(info.pluginDir)
-          : null;
-        entries.push({ ...info, pluginCompare });
+      for (const variant of getBinShimVariants()) {
+        for (const spec of BIN_SHIM_SPECS) {
+          const info = await inspectBinShim(dir, spec, variant);
+          const pluginCompare = info.pluginDir
+            ? await canonicalizeEntryComparePath(info.pluginDir)
+            : null;
+          entries.push({ ...info, pluginCompare });
+        }
       }
     }
     const owned = entries.filter((e) => e.owned);
@@ -1065,11 +1688,13 @@ async function findMatchingBinShims(targetPluginDir, binShimDir = "", env = proc
   const matches = [];
   for (const dir of dirs) {
     if (!(await isDirSafe(dir))) continue;
-    for (const spec of BIN_SHIM_SPECS) {
-      const info = await inspectBinShim(dir, spec);
-      if (!info.owned || !info.pluginDir) continue;
-      if ((await canonicalizeEntryComparePath(info.pluginDir)) === targetCompare) {
-        matches.push({ ...info, binDir: dir });
+    for (const variant of getBinShimVariants()) {
+      for (const spec of BIN_SHIM_SPECS) {
+        const info = await inspectBinShim(dir, spec, variant);
+        if (!info.owned || !info.pluginDir) continue;
+        if ((await canonicalizeEntryComparePath(info.pluginDir)) === targetCompare) {
+          matches.push({ ...info, binDir: dir });
+        }
       }
     }
   }
@@ -1135,6 +1760,7 @@ function parseArgs(argv) {
     repoUrl: "",
     clearRepoUrl: false,
     spill: null,
+    nodePath: "",
     reset: false,
     rules: false,
     binShim: false,
@@ -1270,6 +1896,28 @@ function parseArgs(argv) {
         );
       }
       opts.spill = parsedSpill;
+    } else if (matchFlag(a, "--node-path")) {
+      const value = consumeFlagValue(
+        args,
+        idxRef,
+        "--node-path",
+        "Missing value after --node-path (expected: auto | node | /path/to/node)",
+      );
+      const trimmed = value.trim();
+      const lower = trimmed.toLowerCase();
+      if (lower === "auto") {
+        opts.nodePath = "auto";
+      } else if (lower === "node" || lower === "bare") {
+        opts.nodePath = "node";
+      } else {
+        const expanded = expandHomePrefix(trimmed);
+        if (!expanded || !path.isAbsolute(expanded)) {
+          throw new Error(
+            `Invalid value after --node-path '${value}' (expected: auto | node | /path/to/node)`,
+          );
+        }
+        opts.nodePath = path.resolve(expanded);
+      }
     } else if (matchFlag(a, "--skip-version")) {
       opts.skipVersion = consumeFlagValue(args, idxRef, "--skip-version");
     } else if (a === "--code-mode") {
@@ -1304,9 +1952,21 @@ function parseArgs(argv) {
       opts.channel !== null ||
       Boolean(opts.repoUrl) ||
       opts.clearRepoUrl ||
-      opts.spill !== null)
+      opts.spill !== null ||
+      opts.nodePath)
   ) {
     throw new Error("--reset cannot be combined with config modification flags.");
+  }
+  if (
+    opts.nodePath &&
+    !["install", "update", "config", "mcp-config"].includes(opts.subcommand)
+  ) {
+    throw new Error(
+      "--node-path is only supported with 'install', 'update', 'config', or 'mcp-config'.",
+    );
+  }
+  if (opts.nodePath && opts.nodePath !== "auto" && opts.nodePath !== "node") {
+    assertValidExplicitNodePath(opts.nodePath);
   }
   if (
     (opts.binShim || opts.binShimDir) &&
@@ -1349,6 +2009,7 @@ function printHelp() {
       "  --channel <release|main>             Update channel",
       "  --repo <url|default>                 Override git repo URL ('default'/'none'/'clear'/'reset' resets)",
       "  --spill <on|off>                     Save >inline-limit tool outputs to private spill cache (default on)",
+      "  --node-path <auto|node|path>         Pin Node.js >=22 executable in MCP settings (default: auto)",
       "  --reset                              (config) Clear persisted preferences in cline-fast.json & config.json",
       "  --rules                              Include routing rules with mcp-config",
       "  --bin-shim                           Install 'cline-fast' and 'cline-fast-mcp' shims on PATH",
@@ -1449,7 +2110,57 @@ function updateUserProfileConfig(opts, env = process.env) {
   return { cfgPath, config: next };
 }
 
-function buildMcpServerEntry(serverEntryPath, opts) {
+function resolveEffectiveNodePathSettings(
+  explicitOverride = "",
+  env = process.env,
+  existingCommand = null,
+) {
+  const explicit = parseNodePathPreference(explicitOverride, env);
+  const rawEnv = getEnvValueCaseAware(env, "CLINE_FAST_NODE_PATH", process.platform);
+  const envTrimmed = typeof rawEnv === "string" ? rawEnv.trim() : "";
+  const envParsed = envTrimmed ? parseNodePathPreference(envTrimmed, env) : "";
+  const invalidEnvOverride =
+    envTrimmed && !envParsed
+      ? { key: "CLINE_FAST_NODE_PATH", value: envTrimmed }
+      : null;
+
+  const cfgPath = path.join(getUpdaterCacheDir(env), "config.json");
+  const cfg = readJsonSafe(cfgPath) || {};
+  const saved = parseNodePathPreference(cfg.nodePath, env);
+  const preference = explicit || envParsed || saved || "auto";
+  const resolved = resolveNodeCommandForPlugin({
+    modeOrPath: preference,
+    explicit,
+    envValue: envParsed,
+    saved,
+    env,
+    existingCommand,
+  });
+
+  return {
+    preference,
+    command: resolved.command,
+    source: resolved.source,
+    saved: saved || null,
+    envOverride: envParsed ? "CLINE_FAST_NODE_PATH" : null,
+    invalidEnvOverride,
+  };
+}
+
+async function resolveWindowsPs1NodeExecutable(explicitNodePath = "", env = process.env) {
+  const info = resolveEffectiveNodePathSettings(explicitNodePath, env);
+  return info.command && info.command !== "node" ? info.command : null;
+}
+
+function extractMcpEntryCommand(entry) {
+  if (!entry || typeof entry !== "object") return null;
+  if (entry.transport && typeof entry.transport === "object" && typeof entry.transport.command === "string") {
+    return entry.transport.command;
+  }
+  return typeof entry.command === "string" ? entry.command : null;
+}
+
+function buildMcpServerEntry(serverEntryPath, opts = {}, env = process.env, existingCommand = null) {
   const ctxProfile = opts.contextProfile || opts.profile || "ollama-64k";
   const args = [serverEntryPath, "--context-profile", ctxProfile];
   if (opts.tools && opts.tools !== "all") {
@@ -1460,7 +2171,7 @@ function buildMcpServerEntry(serverEntryPath, opts) {
   if (opts.schemaCompat) {
     args.push("--schema-compat", opts.schemaCompat);
   }
-  if (opts.maxBytes !== null) {
+  if (opts.maxBytes !== null && opts.maxBytes !== undefined) {
     args.push("--max-bytes", String(opts.maxBytes));
   }
   if (opts.codeMode === true) {
@@ -1468,10 +2179,15 @@ function buildMcpServerEntry(serverEntryPath, opts) {
   } else if (opts.codeMode === false) {
     args.push("--no-code-mode");
   }
+  const nodeResolved = resolveEffectiveNodePathSettings(
+    opts.nodePath || "",
+    env,
+    existingCommand,
+  );
   return {
     transport: {
       type: "stdio",
-      command: "node",
+      command: nodeResolved.command,
       args,
     },
   };
@@ -1488,10 +2204,49 @@ function upsertMcpSettings(serverEntryPath, opts, env = process.env) {
     root.mcpServers && typeof root.mcpServers === "object" && !Array.isArray(root.mcpServers)
       ? { ...root.mcpServers }
       : {};
-  servers[PLUGIN_NAME] = buildMcpServerEntry(serverEntryPath, opts);
+  const prevCommand = extractMcpEntryCommand(servers[PLUGIN_NAME]);
+  servers[PLUGIN_NAME] = buildMcpServerEntry(serverEntryPath, opts, env, prevCommand);
   root.mcpServers = servers;
   writeJsonAtomicallySync(mcpPath, root);
   return mcpPath;
+}
+
+function refreshMcpSettingsNodeCommand(opts = {}, env = process.env) {
+  const mcpPath = getMcpSettingsPath(env);
+  const existing = readJsonSafe(mcpPath);
+  if (
+    !existing ||
+    typeof existing !== "object" ||
+    Array.isArray(existing) ||
+    !existing.mcpServers ||
+    typeof existing.mcpServers !== "object" ||
+    Array.isArray(existing.mcpServers) ||
+    !existing.mcpServers[PLUGIN_NAME] ||
+    typeof existing.mcpServers[PLUGIN_NAME] !== "object"
+  ) {
+    return null;
+  }
+  const entry = existing.mcpServers[PLUGIN_NAME];
+  const prevCommand = extractMcpEntryCommand(entry);
+  const resolved = resolveEffectiveNodePathSettings(opts.nodePath || "", env, prevCommand);
+  if (prevCommand === resolved.command) {
+    return { mcpPath, command: resolved.command, updated: false };
+  }
+  const nextEntry = { ...entry };
+  if (nextEntry.transport && typeof nextEntry.transport === "object") {
+    nextEntry.transport = { ...nextEntry.transport, command: resolved.command };
+  } else {
+    nextEntry.command = resolved.command;
+  }
+  const nextRoot = {
+    ...existing,
+    mcpServers: {
+      ...existing.mcpServers,
+      [PLUGIN_NAME]: nextEntry,
+    },
+  };
+  writeJsonAtomicallySync(mcpPath, nextRoot);
+  return { mcpPath, command: resolved.command, updated: true };
 }
 
 function removeMcpSettingsEntry(env = process.env) {
@@ -1652,7 +2407,7 @@ async function verifyMcpServerLive(pluginRoot, env = process.env) {
         params: {
           protocolVersion: "2024-11-05",
           capabilities: {},
-          clientInfo: { name: "cline-fast-doctor", version: "0.3.5" },
+          clientInfo: { name: "cline-fast-doctor", version: "0.4.0" },
         },
       },
       { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
@@ -1714,12 +2469,13 @@ async function runInstall(opts) {
     await fs.copyFile(srcRules, rulesPath);
   }
 
-  if (opts.spill !== null || opts.repoUrl || opts.clearRepoUrl) {
+  if (opts.spill !== null || opts.repoUrl || opts.clearRepoUrl || opts.nodePath) {
     const updaterCfgPath = path.join(getUpdaterCacheDir(), "config.json");
     const updaterCfg = readJsonSafe(updaterCfgPath) || {};
     if (opts.spill !== null) updaterCfg.spill = opts.spill;
     if (opts.repoUrl) updaterCfg.repoUrl = opts.repoUrl;
     if (opts.clearRepoUrl) delete updaterCfg.repoUrl;
+    if (opts.nodePath) updaterCfg.nodePath = opts.nodePath;
     writeJsonAtomicallySync(updaterCfgPath, updaterCfg);
   }
   const pluginSmoke = await verifyPluginInProcess(targetDir);
@@ -1933,7 +2689,8 @@ async function runConfig(opts) {
       opts.channel !== null ||
       Boolean(opts.repoUrl) ||
       opts.clearRepoUrl ||
-      opts.spill !== null;
+      opts.spill !== null ||
+      Boolean(opts.nodePath);
 
     let cfgResult = null;
     if (hasProfileChange) {
@@ -1946,11 +2703,17 @@ async function runConfig(opts) {
       if (opts.repoUrl) updaterCfg.repoUrl = opts.repoUrl;
       if (opts.clearRepoUrl) delete updaterCfg.repoUrl;
       if (opts.spill !== null) updaterCfg.spill = opts.spill;
+      if (opts.nodePath) updaterCfg.nodePath = opts.nodePath;
       writeJsonAtomicallySync(updaterCfgPath, updaterCfg);
     }
 
     currentProfileCfg =
       cfgResult?.config ?? (readJsonSafe(cfgPath) || { contextProfile: "ollama-64k", toolProfile: "full" });
+  }
+
+  let refreshedMcp = null;
+  if (opts.nodePath || opts.reset) {
+    refreshedMcp = refreshMcpSettingsNodeCommand(opts);
   }
 
   const effectiveRepoUrl =
@@ -1959,6 +2722,7 @@ async function runConfig(opts) {
   const effectiveSpill = rawEnvSpill
     ? !SPILL_DISABLED_VALUES.has(rawEnvSpill.toLowerCase())
     : (parseSpillConfigValue(updaterCfg.spill) ?? true);
+  const effectiveNodePath = resolveEffectiveNodePathSettings(opts.nodePath || "");
 
   if (opts.json) {
     process.stdout.write(
@@ -1974,6 +2738,8 @@ async function runConfig(opts) {
             toolProfile: currentProfileCfg.toolProfile || "full",
             repoUrl: effectiveRepoUrl,
             spill: effectiveSpill,
+            nodePath: effectiveNodePath,
+            ...(refreshedMcp ? { mcpSettingsRefreshed: refreshedMcp } : {}),
           },
           ...(opts.reset ? { reset: true } : {}),
         },
@@ -1989,8 +2755,16 @@ async function runConfig(opts) {
   console.log(`Updater config (${updaterCfgPath}):`);
   console.log(JSON.stringify(updaterCfg, null, 2));
   console.log(
-    `Effective settings: repoUrl=${effectiveRepoUrl}, spill=${effectiveSpill ? "on" : "off"}`,
+    `Effective settings: repoUrl=${effectiveRepoUrl}, spill=${effectiveSpill ? "on" : "off"}, nodePath=${effectiveNodePath.preference} -> ${effectiveNodePath.command}`,
   );
+  if (effectiveNodePath.invalidEnvOverride) {
+    console.warn(
+      `Warning: ignoring invalid ${effectiveNodePath.invalidEnvOverride.key}='${effectiveNodePath.invalidEnvOverride.value}'.`,
+    );
+  }
+  if (refreshedMcp?.updated) {
+    console.log(`Updated MCP settings command in ${refreshedMcp.mcpPath} -> ${refreshedMcp.command}`);
+  }
   if (opts.reset) {
     console.log("Reset persisted preferences in cline-fast.json and config.json.");
   }
@@ -2002,7 +2776,7 @@ function runMcpConfig(opts) {
     ? installedServer
     : path.join(SOURCE_ROOT, "dist", "mcp-server.mjs");
 
-  const entry = buildMcpServerEntry(serverPath, opts);
+  const entry = buildMcpServerEntry(serverPath, opts, process.env);
   const clineDesktopSnippet = {
     mcpServers: {
       [PLUGIN_NAME]: entry,
@@ -2074,8 +2848,14 @@ async function runDoctor(opts) {
     ? clineConfig.mcp.find((m) => m.name === PLUGIN_NAME || m.id === PLUGIN_NAME) ?? null
     : null;
 
-  const mcpSettings = readJsonSafe(getMcpSettingsPath());
-  const hasMcpEntry = Boolean(mcpSettings?.mcpServers?.[PLUGIN_NAME]);
+  const mcpSettingsPath = getMcpSettingsPath();
+  const mcpSettings = readJsonSafe(mcpSettingsPath);
+  const configuredMcpEntry = mcpSettings?.mcpServers?.[PLUGIN_NAME];
+  const hasMcpEntry = Boolean(configuredMcpEntry);
+  const configuredMcpCommand = extractMcpEntryCommand(configuredMcpEntry);
+  const nodePathInfo = resolveEffectiveNodePathSettings("", process.env, configuredMcpCommand);
+  const bareNodeMcpHint =
+    configuredMcpCommand === "node" && (nodePathInfo.preference || "auto") === "auto";
   const profileCfg = readJsonSafe(getClineFastConfigPath());
   const spillCache = await inspectSpillCache();
   const binShims =
@@ -2092,6 +2872,11 @@ async function runDoctor(opts) {
       !hasBrokenBinShims &&
       !(clinePlugin?.loadError),
     node: { version: process.version, ok: nodeOk },
+    nodePath: {
+      ...nodePathInfo,
+      configuredMcpCommand,
+      bareNodeMcpHint,
+    },
     ripgrep: { available: rgAvailable },
     clineCli: { binary: cliBin },
     activeRoot,
@@ -2126,6 +2911,20 @@ async function runDoctor(opts) {
       console.log("- Cline plugin discovery: not registered in cline config");
     }
     console.log(`- cline_mcp_settings.json entry: ${hasMcpEntry ? "present" : "absent"}`);
+    console.log(
+      `- Node.js launcher pin (--node-path): ${nodePathInfo.preference} -> ${nodePathInfo.command} (${nodePathInfo.source})`,
+    );
+    if (nodePathInfo.invalidEnvOverride) {
+      const compactBadNode = nodePathInfo.invalidEnvOverride.value.replace(/\s+/g, " ").slice(0, 80);
+      console.warn(
+        `      Warning: ignoring invalid ${nodePathInfo.invalidEnvOverride.key}='${compactBadNode}'.`,
+      );
+    }
+    if (bareNodeMcpHint) {
+      console.log(
+        `      Hint: cline_mcp_settings.json uses bare "node"; run 'node "${path.join(activeRoot, "scripts", "install.mjs")}" config --node-path auto' so GUI hosts without shell PATH can launch cline-fast.`,
+      );
+    }
     const sc = report.spillCache;
     if (sc) {
       const spillParts = [];
@@ -2196,6 +2995,12 @@ async function runDoctor(opts) {
 
 async function runUpdate(opts) {
   const targetDir = getGlobalPluginDir(opts.project);
+  if (opts.nodePath) {
+    const updaterCfgPath = path.join(getUpdaterCacheDir(), "config.json");
+    const updaterCfg = readJsonSafe(updaterCfgPath) || {};
+    updaterCfg.nodePath = opts.nodePath;
+    writeJsonAtomicallySync(updaterCfgPath, updaterCfg);
+  }
   const updaterPath = fsSync.existsSync(path.join(targetDir, "dist", "updater.mjs"))
     ? path.join(targetDir, "dist", "updater.mjs")
     : path.join(SOURCE_ROOT, "dist", "updater.mjs");
@@ -2216,6 +3021,9 @@ async function runUpdate(opts) {
   });
   process.exitCode = res.status ?? 1;
   if (!opts.check && (res.status ?? 1) === 0 && !opts.skipVersion && !opts.clearSkip) {
+    if (opts.nodePath) {
+      refreshMcpSettingsNodeCommand(opts);
+    }
     if (opts.binShim || opts.binShimDir) {
       await installBinShims(targetDir, opts);
     } else if (!(opts.project && !opts.binShimDir) && process.platform !== "win32") {
@@ -2264,12 +3072,19 @@ function isDirectExecution() {
 }
 
 export {
+  assertValidExplicitNodePath,
+  buildMcpServerEntry,
   getDefaultBinShimDirs,
   inspectBinShim,
   isInsideNodeModules,
+  isPowerShellExecutionPolicyPermissive,
+  parseNodePathPreference,
   parseShimWrapper,
   renderPosixShimWrapper,
   renderWindowsCmdShim,
+  renderWindowsPs1Shim,
+  resolveNodeCommandForPlugin,
+  shouldWriteWindowsPs1Shim,
   writeFileAtomicallyAsync as writeFileAtomically,
 };
 

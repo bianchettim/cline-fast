@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import { after, before, describe, it } from "node:test";
 import {
   createClineFastPlugin,
+  isSubagentPluginContext,
   type AgentTool,
   type PluginApi,
 } from "../src/cline-plugin.js";
@@ -336,5 +337,32 @@ describe("ClineCore native plugin (cline-fast)", () => {
       reply: string;
     };
     assert.match(minStatus.reply, /toolProfile: minimal/);
+  });
+
+  it("identifies subagent PluginContext sessions so background updater is skipped", async () => {
+    assert.equal(isSubagentPluginContext(undefined), false);
+    assert.equal(isSubagentPluginContext({ session: { sessionId: "main-1" } }), false);
+    assert.equal(isSubagentPluginContext({ session: { sessionId: "sub-1", isSubagent: true } }), true);
+    assert.equal(isSubagentPluginContext({ session: { sessionId: "sub-2", parentSessionId: "main-1" } }), true);
+    assert.equal(isSubagentPluginContext({ session: { sessionId: "sub-3", conversationId: "c-2", rootConversationId: "c-1" } }), true);
+    assert.equal(isSubagentPluginContext({ isSubagent: true }), true);
+    assert.equal(isSubagentPluginContext({ session: { sessionId: "sub-4" }, parentSessionId: "main-1" }), true);
+    assert.equal(isSubagentPluginContext({ session: { sessionId: "child", rootSessionId: "root-1" } }), true);
+
+    const subPlugin = createClineFastPlugin({
+      env: { HOME: fakeHome, USERPROFILE: fakeHome, CLINE_FAST_AUTO_UPDATE: "auto" },
+      pluginDir: process.cwd(),
+      enableUpdater: true,
+    });
+    const tools: AgentTool[] = [];
+    await subPlugin.setup(
+      {
+        registerTool: (t) => tools.push(t),
+        registerRule: () => {},
+        registerCommand: () => {},
+      },
+      { session: { sessionId: "sess-subagent", isSubagent: true }, workspaceInfo: { rootPath: wsDir } },
+    );
+    assert.ok(tools.length >= 3);
   });
 });

@@ -6,8 +6,8 @@ Security fixes are applied to the latest release and the `main` branch:
 
 | Version | Supported |
 | :--- | :---: |
-| `main` / latest `0.3.x` | :white_check_mark: |
-| `< 0.3.0` | :x: |
+| `main` / latest `0.4.x` | :white_check_mark: |
+| `< 0.4.0` | :x: |
 
 ## Security Model
 
@@ -18,7 +18,7 @@ Security fixes are applied to the latest release and the `main` branch:
 - **Workspace write boundary & `.git` guard** — `apply_edits` defaults to refusing file writes and `verify.cwd` targets outside workspace `cwd` (including `../`, out-of-workspace paths, symlink escapes, and `.git` internal metadata; opt out explicitly via `CLINE_FAST_ALLOW_OUTSIDE_CWD=1`), and `rules/cline-fast.md` prohibits write tools in read-only Plan Mode.
 - **Read-only Git allowlist & least-privilege mode** — `batch_search` strictly restricts `git` queries to read-only subcommands and blocks flag injection (`-c`, `--git-dir`, `--ext-diff`, etc.). Users who want a strictly read-only setup can run with `--profile readonly`.
 - **Isolated Local Code Mode (`run_script`)** — optional and disabled by default; executes async JS snippets in an isolated Node 22 child process with scrubbed environment variables (API keys/tokens removed) and disabled network globals (`fetch`/`WebSocket`).
-- **Notify-by-default updater with anti-tag-hijacking & SHA-256 verification** — background update checks default to **`notify`-only** (never silently overwriting local files unless you run `update` or opt in via `config --auto-update auto`; disable network checks completely via `config --auto-update off` or `CLINE_FAST_AUTO_UPDATE=off`). Checks contact only GitHub over HTTPS, pin observed release tag → commit SHAs (`knownTagCommits`) to refuse force re-tagged / hijacked tags, verify cloned `HEAD` matches the peeled commit SHA, support GitHub Release `SHA256SUMS.txt` verification (enforced when `CLINE_FAST_REQUIRE_CHECKSUMS=1`), and run a live smoke test before swapping files.
+- **Notify-by-default updater with anti-tag-hijacking & SHA-256 verification** — background update checks default to **`notify`-only** (never silently overwriting local files unless you run `update` or opt in via `config --auto-update auto`; disable network checks completely via `config --auto-update off` or `CLINE_FAST_AUTO_UPDATE=off`; subagent contexts skip background updates automatically). Checks contact only GitHub over HTTPS, pin observed release tag → commit SHAs (`knownTagCommits`) to refuse force re-tagged / hijacked tags, verify cloned `HEAD` matches the peeled commit SHA, enforce fail-closed `SHA256SUMS.txt` verification whenever a release publishes checksums (use `CLINE_FAST_REQUIRE_CHECKSUMS=1` to require them unconditionally), and run a live smoke test before swapping files.
 - **Private spill-on-overflow cache** — oversized tool outputs written under `~/.cline/cache/cline-fast/spills/` use `0o700`/`0o600` permissions with symlink/ownership checks (`config --spill off` or `CLINE_FAST_SPILL=0` disables spilling).
 - **Immutable release pipeline & build provenance** — GitHub Actions workflows pin third-party actions to full 40-char commit SHAs, verify `dist/` bundle reproducibility, and publish `SHA256SUMS.txt` plus SLSA build provenance attestations (`actions/attest-build-provenance`).
 
@@ -29,7 +29,7 @@ Any developer can verify `cline-fast` locally without trusting pre-built bundles
 1. **Confirm zero runtime dependencies**: Inspect `package.json` — only build-time `devDependencies` (`esbuild`, `typescript`, `@types/node`), zero `dependencies`.
 2. **Verify reproducible bundles (`dist/` == `src/`)**:
    ```bash
-   git clone --branch v0.3.5 --depth 1 https://github.com/bianchettim/cline-fast.git
+   git clone --branch v0.4.0 --depth 1 https://github.com/bianchettim/cline-fast.git
    cd cline-fast && npm ci && npm run build && git diff --exit-code -- dist/
    ```
    Exit code `0` confirms every byte of `dist/` matches the TypeScript source.

@@ -187,7 +187,7 @@ describe("cline-fast MCP stdio server", () => {
     assert.ok(JSON.stringify(tools[0]!.inputSchema).includes('"minItems"'));
   });
 
-  it("supports --profile ollama-96k with minimal schema and v0.3.5 serverInfo", async () => {
+  it("supports --profile ollama-96k with minimal schema and v0.4.0 serverInfo", async () => {
     const res = await sendMessages(
       [
         {
@@ -203,7 +203,7 @@ describe("cline-fast MCP stdio server", () => {
     assert.equal(res.code, 0, res.stderr);
     const parsed = res.stdout.trim().split("\n").map((l) => JSON.parse(l));
     const init = parsed.find((m) => m.id === 1);
-    assert.equal(init.result.serverInfo.version, "0.3.5");
+    assert.equal(init.result.serverInfo.version, "0.4.0");
     const list = parsed.find((m) => m.id === 2);
     const tools = list.result.tools as Array<{ name: string; inputSchema: Record<string, unknown> }>;
     assert.equal(tools.length, 5);
@@ -318,5 +318,45 @@ describe("cline-fast MCP stdio server", () => {
     const conflictRes = await sendMessages([], ["--profile", "readonly", "--tools", "batch_search"]);
     assert.equal(conflictRes.code, 1);
     assert.match(conflictRes.stderr, /Cannot combine --profile and --tools/);
+  });
+
+  it("rejects empty/missing --schema-compat and resets defaultCwd on empty roots/list", async () => {
+    for (const badArgs of [["--schema-compat="], ["--schema-compat"]]) {
+      const badSchema = await sendMessages([], badArgs);
+      assert.equal(badSchema.code, 1);
+      assert.match(badSchema.stderr, /Invalid --schema-compat|Missing value (?:for|after) --schema-compat/);
+    }
+
+    const res = await sendMessages(
+      [
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2024-11-05",
+            capabilities: { roots: { listChanged: true } },
+            clientInfo: { name: "test", version: "1" },
+          },
+        },
+        { jsonrpc: "2.0", id: 2, method: "notifications/initialized" },
+        {
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: {
+            name: "batch_search",
+            arguments: { queries: [{ type: "glob", pattern: "*.ts" }] },
+          },
+        },
+      ],
+      [],
+      {},
+      os.homedir(),
+    );
+    assert.equal(res.code, 0, res.stderr);
+    const parsed = res.stdout.trim().split("\n").map((l) => JSON.parse(l));
+    const listRootsReq = parsed.find((m) => m.method === "roots/list");
+    assert.ok(listRootsReq, "Expected server to request roots/list");
   });
 });

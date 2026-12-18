@@ -13,6 +13,7 @@ import { hydrateErrorContext } from "../utils/error-hydrate.js";
 import {
   buildNonInteractiveCheckEnv,
   detectWatchModeHint,
+  detectWindowsCmdSingleQuoteHint,
   MCP_CALL_BUDGET_SEC,
   runShellCommandAsync,
 } from "../utils/exec-utils.js";
@@ -36,7 +37,9 @@ import {
   truncateHeadTailWithByteNotice,
   truncateWithByteNotice,
 } from "../utils/output-filter.js";
+import { formatDidYouMeanSuffix, isEnoentError } from "../utils/path-suggest.js";
 import { reserveSpill } from "../utils/spill.js";
+import { invalidateCachesAfterWrite } from "../utils/workspace-cache.js";
 
 export interface EditHunk {
   target: string;
@@ -1383,6 +1386,19 @@ async function commitPlannedWrites(
       }
     }
     await writePlannedFiles(plans, maxBytes);
+    const affectedPaths: string[] = [];
+    let createdAny = false;
+    for (const plan of plans) {
+      if (plan.isNoOp) continue;
+      affectedPaths.push(plan.absPath);
+      if (plan.writeTargetPath !== plan.absPath) {
+        affectedPaths.push(plan.writeTargetPath);
+      }
+      if (plan.created) createdAny = true;
+    }
+    if (affectedPaths.length > 0) {
+      invalidateCachesAfterWrite(affectedPaths, createdAny);
+    }
   } finally {
     release();
   }
@@ -1580,6 +1596,9 @@ function normalizeEditHunk(
     ok: true,
     hunk: {
       ...(rawHunk as unknown as EditHunk),
+      ...(rawHunk.startLine === null ? { startLine: undefined } : {}),
+      ...(rawHunk.endLine === null ? { endLine: undefined } : {}),
+      ...(rawHunk.replaceAll === null ? { replaceAll: undefined } : {}),
       target: (targetRes as { ok: true; value: unknown }).value as string,
       replacement: (replacementRes as { ok: true; value: unknown }).value as string,
     },
@@ -1686,12 +1705,22 @@ function formatBestEffortPartialResult(params: {
   partialHeader: string;
   errors: string[];
   summaryLines: string[];
+  appliedPaths?: string[];
   noOpCount: number;
   dryRun: boolean;
   verifySkipped: boolean;
   maxBytes: number;
 }): string {
-  const { partialHeader, errors, summaryLines, noOpCount, dryRun, verifySkipped, maxBytes } = params;
+  const {
+    partialHeader,
+    errors,
+    summaryLines,
+    appliedPaths = [],
+    noOpCount,
+    dryRun,
+    verifySkipped,
+    maxBytes,
+  } = params;
   const failedHeading = dryRun
     ? "Failed (correct these files and retry the full dry run):"
     : "Failed (retry all intended edits for these failed files; skip applied files):";
@@ -1765,6 +1794,29 @@ function formatBestEffortPartialResult(params: {
         omitted > 0
           ? `${appliedPrefix}${keptLines.join("\n")}\n... (+${omitted} more applied file(s) omitted; total ${totalPhrase})`
           : `${appliedPrefix}${keptLines.join("\n")}`;
+    } else if (appliedPaths.length > 0) {
+      // Compact comma-separated fallback preserves applied file names even under tight byte budgets
+      const compactPrefix = dryRun
+        ? "Applied paths (valid): "
+        : "Applied paths (skip on retry): ";
+      const keptPaths: string[] = [];
+      let pathBytes = Buffer.byteLength(compactPrefix, "utf8");
+      for (let i = 0; i < appliedPaths.length; i++) {
+        const p = appliedPaths[i]!;
+        const rem = appliedPaths.length - (i + 1);
+        const suffix = rem > 0 ? ` (+${rem} more)` : "";
+        const piece = keptPaths.length > 0 ? `, ${p}` : p;
+        const pieceBytes = Buffer.byteLength(piece, "utf8");
+        if (pathBytes + pieceBytes + Buffer.byteLength(suffix, "utf8") > remainingForApplied) {
+          break;
+        }
+        keptPaths.push(p);
+        pathBytes += pieceBytes;
+      }
+      if (keptPaths.length > 0) {
+        const rem = appliedPaths.length - keptPaths.length;
+        appliedSection = `${compactPrefix}${keptPaths.join(", ")}${rem > 0 ? ` (+${rem} more)` : ""}`;
+      }
     }
   }
 
@@ -2296,7 +2348,13 @@ export async function runApplyEdits(
     }
     let normalizedHunks: EditHunk[] | undefined;
     const hunkAliasErrors: Array<{ hunkIndex: number; message: string }> = [];
-    if (rawEntry.hunks !== undefined) {
+    const normalizedCreate = rawEntry.create === null ? undefined : rawEntry.create;
+    const normalizedOverwrite = rawEntry.overwrite === null ? undefined : rawEntry.overwrite;
+    // OpenAI strict-schema hosts may emit `hunks: null` when choosing the `create` branch.
+    // Ignore `hunks: null` only when a string `create` payload is present; keep corrupted_literal intact otherwise.
+    const ignoreStrictNullHunks =
+      rawEntry.hunks === null && typeof normalizedCreate === "string";
+    if (rawEntry.hunks !== undefined && !ignoreStrictNullHunks) {
       const parsedHunks = parseMaybeJsonArray(rawEntry.hunks);
       if (!parsedHunks.ok) {
         corruptedItems.push({
@@ -2331,11 +2389,19 @@ export async function runApplyEdits(
       if (hunkCorrupted) continue;
       normalizedHunks = resolvedHunks;
     }
+    // OpenAI strict-schema hosts may fill unused `create` with `""` alongside non-empty `hunks`.
+    const effectiveCreate =
+      normalizedCreate === "" &&
+      Array.isArray(normalizedHunks) &&
+      normalizedHunks.length > 0 &&
+      normalizedOverwrite !== true
+        ? undefined
+        : normalizedCreate;
     normalizedEdits.push({
       path: rawEntry.path as string,
       hunks: normalizedHunks,
-      create: rawEntry.create as string | undefined,
-      overwrite: rawEntry.overwrite as boolean | undefined,
+      create: effectiveCreate as string | undefined,
+      overwrite: normalizedOverwrite as boolean | undefined,
       ...(hunkAliasErrors.length > 0 ? { hunkAliasErrors } : {}),
     });
   }
@@ -2345,13 +2411,14 @@ export async function runApplyEdits(
 
   // Validate optional verify spec up front before touching any files on disk
   let validatedVerify: VerifySpec | null = null;
-  if (input.verify !== undefined) {
-    if (typeof input.verify === "string") {
-      if (input.verify.trim()) {
-        validatedVerify = { command: input.verify };
+  const rawVerify = (input.verify as unknown) === null ? undefined : input.verify;
+  if (rawVerify !== undefined) {
+    if (typeof rawVerify === "string") {
+      if (rawVerify.trim()) {
+        validatedVerify = { command: rawVerify };
       }
-    } else if (isPlainObject(input.verify)) {
-      const cmd = input.verify.command;
+    } else if (isPlainObject(rawVerify)) {
+      const cmd = rawVerify.command;
       if (typeof cmd !== "string" || !cmd.trim()) {
         return {
           text: withValidationExample(
@@ -2361,7 +2428,8 @@ export async function runApplyEdits(
           isError: true,
         };
       }
-      if (input.verify.cwd !== undefined && typeof input.verify.cwd !== "string") {
+      const rawVerifyCwd = rawVerify.cwd === null ? undefined : rawVerify.cwd;
+      if (rawVerifyCwd !== undefined && typeof rawVerifyCwd !== "string") {
         return {
           text: withValidationExample(
             "Validation failed (0 files modified):\n- 'verify.cwd' must be a string.",
@@ -2370,7 +2438,8 @@ export async function runApplyEdits(
           isError: true,
         };
       }
-      const rawSpecTimeout = input.verify.timeoutSec as unknown;
+      const rawSpecTimeout: unknown =
+        rawVerify.timeoutSec === null ? undefined : rawVerify.timeoutSec;
       const parsedSpecTimeout =
         (typeof rawSpecTimeout === "number" ||
           (typeof rawSpecTimeout === "string" && rawSpecTimeout.trim() !== ""))
@@ -2378,7 +2447,7 @@ export async function runApplyEdits(
           : undefined;
       validatedVerify = {
         command: cmd,
-        cwd: input.verify.cwd,
+        cwd: rawVerifyCwd,
         timeoutSec:
           parsedSpecTimeout !== undefined && Number.isFinite(parsedSpecTimeout)
             ? parsedSpecTimeout
@@ -2395,7 +2464,8 @@ export async function runApplyEdits(
     }
   }
 
-  if (input.diff !== undefined && typeof input.diff !== "boolean") {
+  const rawDiff = (input.diff as unknown) === null ? undefined : input.diff;
+  if (rawDiff !== undefined && typeof rawDiff !== "boolean") {
     return {
       text: withValidationExample(
         "Validation failed (0 files modified):\n- 'diff' must be a boolean.",
@@ -2404,7 +2474,7 @@ export async function runApplyEdits(
       isError: true,
     };
   }
-  const includeDiff = input.diff === true;
+  const includeDiff = rawDiff === true;
 
   const baseCwd = resolvePath(input.cwd || process.cwd());
   const allowOutsideCwd = isOutsideCwdWriteAllowed();
@@ -2672,8 +2742,11 @@ export async function runApplyEdits(
             : `${item.relPath}: file is not valid UTF-8 (hunk edits would corrupt non-UTF-8 bytes; convert to UTF-8 first or rewrite the whole file with create + overwrite: true)`,
         );
       } else {
+        const hint = isEnoentError(err)
+          ? await formatDidYouMeanSuffix(item.absPath, baseCwd)
+          : "";
         errors.push(
-          `${item.relPath}: ${err instanceof Error ? err.message : String(err)}`,
+          `${item.relPath}: ${err instanceof Error ? err.message : String(err)}${hint}`,
         );
       }
       continue;
@@ -2820,6 +2893,7 @@ export async function runApplyEdits(
         partialHeader,
         errors,
         summaryLines,
+        appliedPaths: plans.map((p) => p.relPath),
         noOpCount,
         dryRun: Boolean(input.dryRun),
         verifySkipped: Boolean(!input.dryRun && validatedVerify),
@@ -2855,10 +2929,11 @@ export async function runApplyEdits(
       ? Math.max(300, Math.min(Math.max(1000, maxBytes - 800), Math.trunc(rawMaxVerifyChars)))
       : Math.min(4000, maxBytes - 800);
 
+    const verifyEnv = buildNonInteractiveCheckEnv();
     const res = await runShellCommandAsync(verifySpec.command, {
       cwd: verifyCwd,
       timeoutMs,
-      env: buildNonInteractiveCheckEnv(),
+      env: verifyEnv,
       signal: runtimeOptions.signal,
     });
 
@@ -2879,9 +2954,18 @@ export async function runApplyEdits(
       error: res.error,
     });
     const watchHint = res.timedOut ? detectWatchModeHint(verifySpec.command) : null;
-    const preparedVerify = watchHint
-      ? { ...rawPreparedVerify, bodyText: `${rawPreparedVerify.bodyText}\n${watchHint}` }
-      : rawPreparedVerify;
+    const sqHint =
+      !res.error && !res.timedOut && res.exitCode !== 0
+        ? detectWindowsCmdSingleQuoteHint(verifySpec.command, res.exitCode, process.platform, {
+            cwd: verifyCwd,
+            env: verifyEnv,
+          })
+        : null;
+    const hints = [watchHint, sqHint].filter(Boolean);
+    const preparedVerify =
+      hints.length > 0
+        ? { ...rawPreparedVerify, bodyText: `${rawPreparedVerify.bodyText}\n${hints.join("\n")}` }
+        : rawPreparedVerify;
 
     // Surface verify failures on the very first line so models skimming the
     // header never miss a broken post-edit check.

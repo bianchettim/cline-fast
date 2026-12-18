@@ -19,23 +19,68 @@ else
   DEFAULT_TARGET=""
 fi
 
-if ! command -v node >/dev/null 2>&1; then
+NODE_BIN="$(command -v node 2>/dev/null || true)"
+if [ -z "${NODE_BIN}" ]; then
+  for cand in \
+    /opt/homebrew/bin/node \
+    /usr/local/bin/node \
+    /home/linuxbrew/.linuxbrew/bin/node \
+    /opt/local/bin/node \
+    /usr/bin/node \
+    "${HOME:+${HOME}/.local/bin/node}" \
+    "${HOME:+${HOME}/.volta/bin/node}" \
+    "${HOME:+${HOME}/.local/share/fnm/aliases/default/bin/node}" \
+    "${HOME:+${HOME}/.nvm/current/bin/node}"; do
+    if [ -n "${cand}" ] && [ -f "${cand}" ] && [ -x "${cand}" ]; then
+      NODE_BIN="${cand}"
+      break
+    fi
+  done
+fi
+
+if [ -z "${NODE_BIN}" ]; then
   echo "Error: Node.js >= 22 is required. Install Node.js first: https://nodejs.org/" >&2
   exit 1
 fi
 
-NODE_MAJOR="$(node -p "process.versions.node.split('.')[0]")"
+NODE_MAJOR="$("${NODE_BIN}" -p "process.versions.node.split('.')[0]")"
 if [ "${NODE_MAJOR}" -lt 22 ]; then
-  echo "Error: Node.js >= 22 is required (found $(node -v))." >&2
+  echo "Error: Node.js >= 22 is required (found $("${NODE_BIN}" -v))." >&2
   exit 1
 fi
 
 HAS_SUBCMD=0
-case "${1:-}" in
-  install|mcp|update|config|mcp-config|uninstall|status|doctor|-h|--help)
-    HAS_SUBCMD=1
-    ;;
-esac
+SUBCMD=""
+EXPECT_VAL=0
+for arg in "$@"; do
+  if [ "${EXPECT_VAL}" -eq 1 ]; then
+    EXPECT_VAL=0
+    continue
+  fi
+  case "${arg}" in
+    --)
+      break
+      ;;
+    --mode|--context-profile|--profile|--target|--project|--bin-shim-dir|--max-bytes|--auto-update|--interval|--channel|--repo|--node-path|--spill|--skip-version|--tools|--schema-compat)
+      EXPECT_VAL=1
+      ;;
+    -h|--help)
+      HAS_SUBCMD=1
+      SUBCMD="${arg}"
+      break
+      ;;
+    -*)
+      ;;
+    install|mcp|update|config|mcp-config|uninstall|status|doctor)
+      HAS_SUBCMD=1
+      SUBCMD="${arg}"
+      break
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
 
 # In `curl ... | sh`, $0 is the shell name rather than the installer path.
 # Never infer a local plugin from the current workspace in that case.
@@ -58,27 +103,31 @@ esac
 if [ -n "$SCRIPT_DIR" ] &&
    [ -f "${SCRIPT_DIR}/package.json" ] &&
    [ -f "${SCRIPT_DIR}/scripts/install.mjs" ] &&
-   node -e 'const fs = require("node:fs"); try { if (JSON.parse(fs.readFileSync(process.argv[1], "utf8")).name !== "cline-fast") process.exit(1); } catch { process.exit(1); }' "${SCRIPT_DIR}/package.json"; then
+   "${NODE_BIN}" -e 'const fs = require("node:fs"); try { if (JSON.parse(fs.readFileSync(process.argv[1], "utf8")).name !== "cline-fast") process.exit(1); } catch { process.exit(1); }' "${SCRIPT_DIR}/package.json"; then
   if [ "${HAS_SUBCMD}" -eq 1 ]; then
-    exec node "${SCRIPT_DIR}/scripts/install.mjs" "$@"
+    exec "${NODE_BIN}" "${SCRIPT_DIR}/scripts/install.mjs" "$@"
   else
-    exec node "${SCRIPT_DIR}/scripts/install.mjs" install "$@"
+    exec "${NODE_BIN}" "${SCRIPT_DIR}/scripts/install.mjs" install "$@"
   fi
 fi
 
 # Allow running doctor/status/uninstall directly against an existing install
-if [ "${HAS_SUBCMD}" -eq 1 ] && [ "${1:-}" != "install" ] && [ -n "${DEFAULT_TARGET}" ] && [ -f "${DEFAULT_TARGET}/scripts/install.mjs" ]; then
-  exec node "${DEFAULT_TARGET}/scripts/install.mjs" "$@"
+if [ "${HAS_SUBCMD}" -eq 1 ] && [ "${SUBCMD}" != "install" ] && [ -n "${DEFAULT_TARGET}" ] && [ -f "${DEFAULT_TARGET}/scripts/install.mjs" ]; then
+  exec "${NODE_BIN}" "${DEFAULT_TARGET}/scripts/install.mjs" "$@"
 fi
 
 # Remote clone mode when executed via pipe (e.g. curl -fsSL ... | sh)
 REPO_URL="${CLINE_FAST_REPO:-${DEFAULT_REPO}}"
 case "${REPO_URL}" in
-  -*)
-    echo "Error: Invalid CLINE_FAST_REPO value: repository URL must not start with '-'." >&2
+  ""|-*)
+    echo "Error: Invalid CLINE_FAST_REPO URL: ${REPO_URL}" >&2
     exit 1
     ;;
 esac
+if ! "${NODE_BIN}" -e 'const u = process.argv[1]; if (!u || !u.trim() || u.trim().startsWith("-") || /[\0\r\n]/.test(u)) process.exit(1);' -- "${REPO_URL}"; then
+  echo "Error: Invalid CLINE_FAST_REPO URL: ${REPO_URL}" >&2
+  exit 1
+fi
 
 if ! command -v git >/dev/null 2>&1; then
   echo "Error: git is required for remote installation." >&2
@@ -95,7 +144,7 @@ echo "Cloning cline-fast from ${REPO_URL}..."
 git clone --depth 1 -- "${REPO_URL}" "${TMP_CLONE}"
 
 if [ "${HAS_SUBCMD}" -eq 1 ]; then
-  node "${TMP_CLONE}/scripts/install.mjs" "$@"
+  "${NODE_BIN}" "${TMP_CLONE}/scripts/install.mjs" "$@"
 else
-  node "${TMP_CLONE}/scripts/install.mjs" install "$@"
+  "${NODE_BIN}" "${TMP_CLONE}/scripts/install.mjs" install "$@"
 fi

@@ -572,7 +572,8 @@ export async function runScript(
 
   let resolvedCwd: string;
   try {
-    resolvedCwd = resolvePath(input.cwd?.trim() || ".", process.cwd());
+    const rawCwd = typeof input.cwd === "string" ? input.cwd.trim() : "";
+    resolvedCwd = resolvePath(rawCwd || ".", process.cwd());
     const st = await fs.stat(resolvedCwd);
     if (!st.isDirectory()) {
       return {
@@ -757,6 +758,8 @@ export async function runScript(
       const walked = await walkFiles(baseDir, {
         maxFiles,
         maxDirs: 10_000,
+        respectGitignore: true,
+        ignoreBoundaryRoot: resolvedCwd,
         timeoutMs: Math.min(3_000, remainingMs),
         fileFilter: matcher ? (rel) => matcher.test(rel) : undefined,
       });

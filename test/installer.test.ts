@@ -102,9 +102,31 @@ describe("cline-fast installer, config, doctor, and uninstall", () => {
     );
     assert.ok(mcpSettings.mcpServers["chrome-devtools"], "existing MCP server must be preserved");
     assert.equal(mcpSettings.mcpServers["cline-fast"].transport.type, "stdio");
-    assert.equal(mcpSettings.mcpServers["cline-fast"].transport.command, "node");
+    assert.notEqual(mcpSettings.mcpServers["cline-fast"].transport.command, "node");
+    assert.ok(path.isAbsolute(mcpSettings.mcpServers["cline-fast"].transport.command));
     const rulesInstalled = await fs.readFile(path.join(fakeHome, ".cline", "rules", "cline-fast.md"), "utf8");
     assert.match(rulesInstalled, /cline-fast Routing Rules/);
+
+    // Explicit --node-path node writes bare "node"; config --node-path updates existing MCP command
+    const instBareNode = runInstaller(["install", "--mode", "mcp", "--node-path", "node", "--json"], baseEnv);
+    assert.equal(instBareNode.status, 0, instBareNode.stderr);
+    const mcpBare = JSON.parse(
+      await fs.readFile(
+        path.join(fakeHome, ".cline", "data", "settings", "cline_mcp_settings.json"),
+        "utf8",
+      ),
+    );
+    assert.equal(mcpBare.mcpServers["cline-fast"].transport.command, "node");
+
+    const cfgPinNode = runInstaller(["config", "--node-path", process.execPath, "--json"], baseEnv);
+    assert.equal(cfgPinNode.status, 0, cfgPinNode.stderr);
+    const mcpPinned = JSON.parse(
+      await fs.readFile(
+        path.join(fakeHome, ".cline", "data", "settings", "cline_mcp_settings.json"),
+        "utf8",
+      ),
+    );
+    assert.equal(mcpPinned.mcpServers["cline-fast"].transport.command, path.normalize(process.execPath));
 
     // 4. Doctor passes
     const docRes = runInstaller(["doctor", "--json"], baseEnv);
@@ -176,5 +198,6 @@ describe("cline-fast installer, config, doctor, and uninstall", () => {
     assert.equal(parsedReset.reset, true);
     assert.equal(parsedReset.profileConfig.profile, undefined);
     assert.equal(parsedReset.updaterConfig.spill, undefined);
+    assert.equal(parsedReset.updaterConfig.nodePath, undefined);
   });
 });

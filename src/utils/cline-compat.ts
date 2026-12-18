@@ -113,6 +113,7 @@ export function buildToolDefinitions(opts: {
                 },
                 pattern: { type: "string" },
                 path: { type: "string" },
+                cwd: { type: "string" },
                 glob: { type: "string" },
                 multiline: { type: "boolean" },
                 enclosing: { type: "boolean" },

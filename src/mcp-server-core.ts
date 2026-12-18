@@ -31,7 +31,7 @@ import {
   type ToolProfileName,
 } from "./utils/profile.js";
 
-const SERVER_VERSION = "0.3.5";
+const SERVER_VERSION = "0.4.0";
 const DEFAULT_PLUGIN_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "..",
@@ -165,6 +165,12 @@ export function parseMcpServerCliArgs(
       const rawValue = arg.startsWith("--schema-compat=")
         ? arg.slice("--schema-compat=".length)
         : argv[++i];
+      if (rawValue === undefined || !rawValue.trim()) {
+        return {
+          ok: false,
+          error: "Missing value for --schema-compat (expected: standard | minimal).",
+        };
+      }
       const parsed = parseSchemaCompatMode(rawValue);
       if (!parsed) {
         return {
@@ -429,6 +435,7 @@ export function createClineFastServer(
       return !path.isAbsolute(trimmed) && !isHome;
     },
     onWorkspaceRoots: (paths) => {
+      defaultCwd = undefined;
       for (const candidate of paths) {
         try {
           if (fs.statSync(candidate).isDirectory()) {
