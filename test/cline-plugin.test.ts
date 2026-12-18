@@ -298,6 +298,8 @@ describe("ClineCore native plugin (cline-fast)", () => {
     const schemaJson = JSON.stringify(tools.find((t) => t.name === "batch_search")!.inputSchema);
     assert.ok(!schemaJson.includes('"minItems"'));
     assert.match(rules[0]!.content, /Local 96K \/ single-slot GPU hygiene/);
+    assert.match(rules[0]!.content, />25s[\s\S]*run_checks/);
+    assert.match(rules[0]!.content, /fixed 30s timeout/);
     assert.match(rules[0]!.content, /<=150/);
     assert.match(rules[0]!.content, /Do not re-read unchanged files/);
 

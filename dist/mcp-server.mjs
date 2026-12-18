@@ -25606,7 +25606,7 @@ function buildToolDefinitions(opts) {
     {
       name: "run_checks",
       timeoutMs: (budgetSec + 10) * 1e3,
-      description: `PREFERRED over multiple run_commands for >=2 independent build/lint/test/diagnostic/SSH commands (single short cmd -> run_commands): run up to 12 commands concurrently (shared ${budgetSec}s budget, CI=1 default). 'compact' (default) folds failures; 'full' keeps stdout; failFast stops on first failure. ${cwdNote}`,
+      description: `PREFERRED over run_commands for >=2 independent build/lint/test/diagnostic/SSH commands OR any command >25s (built-in run_commands has a fixed 30s timeout and ignores timeoutSec): run up to 12 commands concurrently (shared ${budgetSec}s budget, integer timeoutSec, CI=1 default). 'compact' (default) folds failures; 'full' keeps stdout; failFast stops on first failure. ${cwdNote}`,
       inputSchema: {
         type: "object",
         properties: {

@@ -23723,7 +23723,7 @@ function buildToolDefinitions(opts) {
     {
       name: "run_checks",
       timeoutMs: (budgetSec + 10) * 1e3,
-      description: `PREFERRED over multiple run_commands for >=2 independent build/lint/test/diagnostic/SSH commands (single short cmd -> run_commands): run up to 12 commands concurrently (shared ${budgetSec}s budget, CI=1 default). 'compact' (default) folds failures; 'full' keeps stdout; failFast stops on first failure. ${cwdNote}`,
+      description: `PREFERRED over run_commands for >=2 independent build/lint/test/diagnostic/SSH commands OR any command >25s (built-in run_commands has a fixed 30s timeout and ignores timeoutSec): run up to 12 commands concurrently (shared ${budgetSec}s budget, integer timeoutSec, CI=1 default). 'compact' (default) folds failures; 'full' keeps stdout; failFast stops on first failure. ${cwdNote}`,
       inputSchema: {
         type: "object",
         properties: {
@@ -24169,7 +24169,7 @@ function renderRoutingRules(config, enabledTools) {
       "| Searches, globs, fuzzy paths, or read-only `git` (`status`/`diff`/`log`/`show`) | `batch_search` | Prefer over `search_codebase`; NEVER shell out `rg`/`grep`/`find`/`ls`/`git status` (text/regex/`symbol`/`related`, `enclosing: true`, <=20 queries) |",
       '| Inspect unknown large files (>300 lines) | `quick_outline` (or `read_slices`) | NEVER shell out `grep "def "`/`"function"`; `mode: "skeleton"` or `read_slices.symbols` (`path::sym`), then `read_files(start_line, end_line)` |',
       "| Edit >=2 hunks/files or edit + verify | `apply_edits` | Prefer over repeated `editor` calls; omit bounds on unique targets (`<=50`-line drifts auto-recover); `diff: true`, `bestEffort: true` |",
-      "| Run >=2 independent build/lint/test/diagnostic/SSH commands | `run_checks` | Prefer over multiple `run_commands` (1 short cmd -> `run_commands`); `compact` failure folding + `CI=1` default + `failFast` |"
+      "| Run >=2 independent commands OR any command >25s (builds/tests/waits/SSH) | `run_checks` | Prefer over `run_commands` (built-in `run_commands` has a fixed 30s timeout and ignores `timeoutSec` \u2014 keep single `run_commands` <=20s); `run_checks` supports integer `timeoutSec`, `compact` folding, `CI=1`, `failFast` |"
     ];
     if (hasCodeMode) {
       lines2.push(
@@ -24221,7 +24221,7 @@ function renderRoutingRules(config, enabledTools) {
     '| Map unknown files (>300 lines) before reading | `quick_outline` (or `read_slices`) | Never shell out `grep "def "`; supports `mode: "skeleton"` & `read_slices.symbols` (`path::sym`) across 5\u20138 files (max 40) |',
     "| Read small files (<300 lines) or known line ranges | Built-in `read_files(start_line, end_line)` | Exact targeted reads with no wasted tokens |",
     "| Edit >=2 hunks, create/update >=2 files, or edit + verify | `apply_edits` | Prefer over repeated `editor` calls: atomic multi-file writes (`bestEffort: true` for >=3 files) + inline `verify` (`CI=1`) |",
-    "| Run >=2 independent build, lint, test, diagnostic, or SSH commands | `run_checks` | Prefer over multiple `run_commands` (single short cmd -> `run_commands`): concurrent execution + `failFast` + `compact` failure folding |"
+    "| Run >=2 independent commands OR any command >25s (build, lint, test, wait, SSH) | `run_checks` | Prefer over `run_commands` (built-in `run_commands` has a fixed 30s timeout and ignores `timeoutSec` \u2014 keep single `run_commands` <=20s): concurrent execution + integer `timeoutSec` + `failFast` + `compact` failure folding |"
   ];
   if (hasCodeMode) {
     lines.push(
