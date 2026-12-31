@@ -903,6 +903,16 @@ describe("apply_edits", () => {
     assert.equal(dupCreate.isError, true);
     assert.match(dupCreate.text, /duplicate entries cannot mix 'create'/);
 
+    const exactDupCreate = await runApplyEdits({
+      cwd: realSubDir,
+      edits: [
+        { path: "CaseDup.ts", create: "first\n" },
+        { path: "CaseDup.ts", create: "second\n" },
+      ],
+    });
+    assert.equal(exactDupCreate.isError, true);
+    assert.match(exactDupCreate.text, /duplicate entries cannot mix 'create'/);
+
     // 3. Single CRLF in an LF-majority script must NOT rewrite the whole file to CRLF,
     //    while preserving untouched lines' exact original line endings
     const scriptPath = path.join(realSubDir, "run.sh");

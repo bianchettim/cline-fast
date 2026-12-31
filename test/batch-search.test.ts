@@ -1857,6 +1857,30 @@ describe("batch_search", () => {
       assert.equal(symMacro.isError, false);
       assert.match(symMacro.text, /#define MY_MACRO/);
       assert.match(symMacro.text, /\[function compute L3-L6\]/);
+
+      // v0.4.1 fileType filters: objc, objcpp, lua, make, makefile
+      await fs.writeFile(path.join(dir, "app.m"), "FT_HIT objc\n");
+      await fs.writeFile(path.join(dir, "app.mm"), "FT_HIT objcpp\n");
+      await fs.writeFile(path.join(dir, "app.lua"), "FT_HIT lua\n");
+      await fs.writeFile(path.join(dir, "Makefile"), "FT_HIT make\n");
+      const ftRes = await runBatchSearch(
+        {
+          cwd: dir,
+          queries: [
+            { type: "text", pattern: "FT_HIT", fileType: "objc", outputMode: "files_with_matches" },
+            { type: "text", pattern: "FT_HIT", fileType: "objcpp", outputMode: "files_with_matches" },
+            { type: "text", pattern: "FT_HIT", fileType: "lua", outputMode: "files_with_matches" },
+            { type: "text", pattern: "FT_HIT", fileType: "make", outputMode: "files_with_matches" },
+            { type: "text", pattern: "FT_HIT", fileType: "makefile", outputMode: "files_with_matches" },
+          ],
+        },
+        { forceNodeFallback: true },
+      );
+      assert.equal(ftRes.isError, false, ftRes.text);
+      assert.match(ftRes.text, /app\.m/);
+      assert.match(ftRes.text, /app\.mm/);
+      assert.match(ftRes.text, /app\.lua/);
+      assert.match(ftRes.text, /Makefile/);
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }

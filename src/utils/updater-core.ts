@@ -1378,11 +1378,77 @@ export async function verifyStagedPlugin(stagingDir: string): Promise<{
   return { ok: true, version: pkg.version };
 }
 
+async function assertManagedCopiedPluginDir(pluginDir: string): Promise<void> {
+  const resolved = path.resolve(pluginDir);
+  let dirStat;
+  try {
+    dirStat = await fs.lstat(resolved);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    throw new Error(
+      `Refusing to update unmanaged directory '${resolved}': ${code === "ENOENT" ? "directory does not exist" : String(err)}`,
+    );
+  }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new Error(`Refusing to update '${resolved}': target is not a regular plugin directory.`);
+  }
+  const manifestPath = path.join(resolved, "package.json");
+  let manifestStat;
+  try {
+    manifestStat = await fs.lstat(manifestPath);
+  } catch {
+    throw new Error(`Refusing to update unmanaged directory '${resolved}': missing package.json.`);
+  }
+  if (manifestStat.isSymbolicLink() || !manifestStat.isFile()) {
+    throw new Error(`Refusing to update '${resolved}': package.json is not a regular file.`);
+  }
+  const manifest = await readJsonFile<{ name?: unknown }>(manifestPath);
+  if (manifest?.name !== "cline-fast") {
+    throw new Error(
+      `Refusing to update unmanaged directory '${resolved}': package.json does not belong to cline-fast.`,
+    );
+  }
+}
+
+async function assertNoSymlinkUnderRoot(rootDir: string, targetPath: string): Promise<void> {
+  const resolvedRoot = path.resolve(rootDir);
+  const resolvedTarget = path.resolve(targetPath);
+  try {
+    const rootStat = await fs.lstat(resolvedRoot);
+    if (rootStat.isSymbolicLink()) {
+      throw new Error(`Refusing to write through symbolic link: ${resolvedRoot}`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      throw err;
+    }
+  }
+  const rel = path.relative(resolvedRoot, resolvedTarget);
+  if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    throw new Error(`Refusing to write outside target directory '${resolvedRoot}': ${resolvedTarget}`);
+  }
+  let cur = resolvedRoot;
+  for (const seg of rel.split(path.sep)) {
+    if (!seg || seg === ".") continue;
+    cur = path.join(cur, seg);
+    try {
+      const st = await fs.lstat(cur);
+      if (st.isSymbolicLink()) {
+        throw new Error(`Refusing to write through symbolic link: ${cur}`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        break;
+      }
+      throw err;
+    }
+  }
+}
+
 export async function syncRuntimeFilesAtomically(
   srcRoot: string,
   dstRoot: string,
 ): Promise<void> {
-  await fs.mkdir(dstRoot, { recursive: true });
   const runtimeWithoutManifest = UPDATER_RUNTIME_FILES.filter((rel) => rel !== "package.json");
   const toCopy: string[] = [...runtimeWithoutManifest];
   for (const opt of UPDATER_OPTIONAL_FILES) {
@@ -1391,6 +1457,12 @@ export async function syncRuntimeFilesAtomically(
     }
   }
   toCopy.push("package.json");
+
+  for (const rel of toCopy) {
+    await assertNoSymlinkUnderRoot(srcRoot, path.join(srcRoot, rel));
+    await assertNoSymlinkUnderRoot(dstRoot, path.join(dstRoot, rel));
+  }
+  await fs.mkdir(dstRoot, { recursive: true });
 
   let seq = 0;
   for (const rel of toCopy) {
@@ -1408,6 +1480,7 @@ export async function syncRuntimeFilesAtomically(
       await fs.rename(tmp, dst);
     } catch {
       try {
+        await assertNoSymlinkUnderRoot(dstRoot, dst);
         await fs.copyFile(tmp, dst);
       } finally {
         await fs.rm(tmp, { force: true }).catch(() => {});
@@ -1509,6 +1582,20 @@ export async function runPluginUpdate(
       installKind,
       message: "Auto-update is disabled.",
     };
+  }
+
+  if (installKind === "copied") {
+    try {
+      await assertManagedCopiedPluginDir(pluginDir);
+    } catch (err) {
+      return {
+        status: "error",
+        currentVersion,
+        latestVersion: null,
+        installKind,
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   const lockToken = await acquireUpdateLock(paths.lockFile);
@@ -1668,6 +1755,10 @@ export async function runPluginUpdate(
       };
     }
 
+    if (installKind === "copied") {
+      await assertManagedCopiedPluginDir(pluginDir);
+    }
+
     // Apply update: stage into temp dir and validate before touching live plugin files
     stagingDir = path.join(
       paths.cacheDir,
@@ -1683,6 +1774,8 @@ export async function runPluginUpdate(
       remote.ref === "HEAD"
         ? [
             "-c",
+            "core.symlinks=false",
+            "-c",
             "core.autocrlf=false",
             "-c",
             "core.eol=lf",
@@ -1694,6 +1787,8 @@ export async function runPluginUpdate(
             stagingDir,
           ]
         : [
+            "-c",
+            "core.symlinks=false",
             "-c",
             "core.autocrlf=false",
             "-c",

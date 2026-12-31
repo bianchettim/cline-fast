@@ -571,4 +571,24 @@ describe("snapshot gitignore, workspaces, paths, and symlink guard", () => {
       assert.doesNotMatch(snap, /leaked-ext-pkg|\(2 pkg\)/);
     });
   });
+
+  it("sorts snapshot entries deterministically by UTF-16 code units and handles non-ENOENT suggest ancestors safely", async () => {
+    await withTempDir(async (dir) => {
+      await fs.mkdir(path.join(dir, "Zdir"), { recursive: true });
+      await fs.mkdir(path.join(dir, "adir"), { recursive: true });
+      await fs.writeFile(path.join(dir, "Zdir/file.ts"), "export const z = 1;\n", "utf8");
+      await fs.writeFile(path.join(dir, "adir/file.ts"), "export const a = 1;\n", "utf8");
+      const snap = await buildWorkspaceSnapshot(dir, { scanTimeoutMs: 2000 });
+      assert.ok(snap);
+      const zIdx = snap.indexOf("Zdir");
+      const aIdx = snap.indexOf("adir");
+      assert.ok(zIdx >= 0 && aIdx >= 0 && zIdx < aIdx, `expected Zdir before adir in:\n${snap}`);
+
+      // File used as parent directory triggers ENOTDIR (non-ENOENT) — suggestSimilarPaths must fail closed
+      const notDir = path.join(dir, "plain.txt");
+      await fs.writeFile(notDir, "hello\n", "utf8");
+      const suggestions = await suggestSimilarPaths(path.join(notDir, "child.ts"), dir);
+      assert.deepEqual(suggestions, []);
+    });
+  });
 });

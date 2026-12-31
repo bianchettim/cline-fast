@@ -1076,18 +1076,20 @@ function renderWindowsPs1Shim(targetScriptPath, nodeExecutable = null) {
   ];
   if (pinNode) {
     lines.push(`$nodeBin = ${toWindowsPs1StringExpr(rawNode)}`);
-    lines.push("if (-not (Test-Path -LiteralPath $nodeBin)) { $nodeBin = 'node' }");
+    lines.push("if (-not (Test-Path -LiteralPath $nodeBin -PathType Leaf)) { $nodeBin = 'node' }");
   } else {
     lines.push("$nodeBin = 'node'");
   }
   lines.push(`$target = ${toWindowsPs1StringExpr(raw)}`);
+  lines.push("$global:LASTEXITCODE = $null");
   lines.push("if ($MyInvocation.ExpectingInput) {");
   lines.push("  $OutputEncoding = [System.Text.UTF8Encoding]::new($false)");
   lines.push("  $input | & $nodeBin $target @args");
   lines.push("} else {");
   lines.push("  & $nodeBin $target @args");
   lines.push("}");
-  lines.push("exit $LASTEXITCODE");
+  lines.push("if ($null -eq $global:LASTEXITCODE) { exit 1 }");
+  lines.push("exit $global:LASTEXITCODE");
   lines.push("");
   return lines.join("\r\n");
 }
@@ -2021,6 +2023,37 @@ function printHelp() {
   );
 }
 
+async function assertNoSymlinkUnderRoot(rootDir, targetPath) {
+  const resolvedRoot = path.resolve(rootDir);
+  const resolvedTarget = path.resolve(targetPath);
+  try {
+    const rootStat = await fs.lstat(resolvedRoot);
+    if (rootStat.isSymbolicLink()) {
+      throw new Error(`Refusing to write through symbolic link: ${resolvedRoot}`);
+    }
+  } catch (err) {
+    if (err?.code !== "ENOENT") throw err;
+  }
+  const rel = path.relative(resolvedRoot, resolvedTarget);
+  if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    throw new Error(`Refusing to write outside target directory '${resolvedRoot}': ${resolvedTarget}`);
+  }
+  let cur = resolvedRoot;
+  for (const seg of rel.split(path.sep)) {
+    if (!seg || seg === ".") continue;
+    cur = path.join(cur, seg);
+    try {
+      const st = await fs.lstat(cur);
+      if (st.isSymbolicLink()) {
+        throw new Error(`Refusing to write through symbolic link: ${cur}`);
+      }
+    } catch (err) {
+      if (err?.code === "ENOENT") break;
+      throw err;
+    }
+  }
+}
+
 async function copyRuntimeFilesAtomically(srcRoot, dstRoot) {
   const canonSrc = path.resolve(srcRoot);
   const canonDst = path.resolve(dstRoot);
@@ -2033,12 +2066,17 @@ async function copyRuntimeFilesAtomically(srcRoot, dstRoot) {
     }
   }
 
-  await fs.mkdir(canonDst, { recursive: true });
   const copyList = [
     ...RUNTIME_FILES.filter((f) => f !== "package.json"),
     ...OPTIONAL_FILES.filter((f) => fsSync.existsSync(path.join(canonSrc, f))),
     "package.json",
   ];
+
+  for (const rel of copyList) {
+    await assertNoSymlinkUnderRoot(canonSrc, path.join(canonSrc, rel));
+    await assertNoSymlinkUnderRoot(canonDst, path.join(canonDst, rel));
+  }
+  await fs.mkdir(canonDst, { recursive: true });
 
   for (const rel of copyList) {
     const src = path.join(canonSrc, rel);
@@ -2050,12 +2088,38 @@ async function copyRuntimeFilesAtomically(srcRoot, dstRoot) {
       await fs.rename(tmp, dst);
     } catch {
       try {
+        await assertNoSymlinkUnderRoot(canonDst, dst);
         await fs.copyFile(tmp, dst);
       } finally {
         await fs.rm(tmp, { force: true }).catch(() => {});
       }
     }
   }
+}
+
+function inspectToolsEnvOverride(env = process.env, platform = process.platform) {
+  let foundKey = null;
+  let foundVal = undefined;
+  if (platform === "win32") {
+    for (const [k, v] of Object.entries(env)) {
+      if (k.toUpperCase() === "CLINE_FAST_TOOLS") {
+        foundKey = k;
+        foundVal = v;
+      }
+    }
+  } else if (Object.hasOwn(env, "CLINE_FAST_TOOLS")) {
+    foundKey = "CLINE_FAST_TOOLS";
+    foundVal = env.CLINE_FAST_TOOLS;
+  }
+  if (foundKey === null || typeof foundVal !== "string") return null;
+  const trimmed = foundVal.trim();
+  if (!trimmed) return null;
+  const parts = trimmed.split(",").map((s) => s.trim());
+  const validSet = new Set(ALL_TOOLS);
+  if (parts.length === 0 || parts.some((p) => p.length === 0 || !validSet.has(p))) {
+    return { key: foundKey, value: trimmed };
+  }
+  return null;
 }
 
 function buildEffectiveToolsArray(rawTools) {
@@ -2326,7 +2390,17 @@ async function verifyPluginInProcess(pluginRoot) {
 async function verifyMcpServerLive(pluginRoot, env = process.env) {
   const serverPath = path.join(pluginRoot, "dist", "mcp-server.mjs");
   const cleanEnv = { ...env };
-  delete cleanEnv.CLINE_FAST_TOOLS;
+  const stripKeys = new Set([
+    "CLINE_FAST_TOOLS",
+    "CLINE_FAST_PROFILE",
+    "CLINE_FAST_TOOL_PROFILE",
+    "CLINE_FAST_CONTEXT_PROFILE",
+  ]);
+  for (const key of Object.keys(cleanEnv)) {
+    if (process.platform === "win32" ? stripKeys.has(key.toUpperCase()) : stripKeys.has(key)) {
+      delete cleanEnv[key];
+    }
+  }
 
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [serverPath], {
@@ -2407,7 +2481,7 @@ async function verifyMcpServerLive(pluginRoot, env = process.env) {
         params: {
           protocolVersion: "2024-11-05",
           capabilities: {},
-          clientInfo: { name: "cline-fast-doctor", version: "0.4.0" },
+          clientInfo: { name: "cline-fast-doctor", version: "0.4.1" },
         },
       },
       { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
@@ -2723,6 +2797,14 @@ async function runConfig(opts) {
     ? !SPILL_DISABLED_VALUES.has(rawEnvSpill.toLowerCase())
     : (parseSpillConfigValue(updaterCfg.spill) ?? true);
   const effectiveNodePath = resolveEffectiveNodePathSettings(opts.nodePath || "");
+  const invalidToolsEnv = inspectToolsEnvOverride(process.env);
+  const invalidEnvOverrides = {};
+  if (effectiveNodePath.invalidEnvOverride) {
+    invalidEnvOverrides.nodePath = effectiveNodePath.invalidEnvOverride;
+  }
+  if (invalidToolsEnv) {
+    invalidEnvOverrides.tools = invalidToolsEnv;
+  }
 
   if (opts.json) {
     process.stdout.write(
@@ -2741,6 +2823,7 @@ async function runConfig(opts) {
             nodePath: effectiveNodePath,
             ...(refreshedMcp ? { mcpSettingsRefreshed: refreshedMcp } : {}),
           },
+          ...(Object.keys(invalidEnvOverrides).length > 0 ? { invalidEnvOverrides } : {}),
           ...(opts.reset ? { reset: true } : {}),
         },
         null,
@@ -2760,6 +2843,12 @@ async function runConfig(opts) {
   if (effectiveNodePath.invalidEnvOverride) {
     console.warn(
       `Warning: ignoring invalid ${effectiveNodePath.invalidEnvOverride.key}='${effectiveNodePath.invalidEnvOverride.value}'.`,
+    );
+  }
+  if (invalidToolsEnv) {
+    const compactBadTools = invalidToolsEnv.value.replace(/\s+/g, " ").slice(0, 80);
+    console.warn(
+      `Warning: CLINE_FAST_TOOLS="${compactBadTools}" is invalid (expected comma-separated names from: ${ALL_TOOLS.join(", ")}); unset or fix it before launching the host MCP server.`,
     );
   }
   if (refreshedMcp?.updated) {
@@ -2854,6 +2943,14 @@ async function runDoctor(opts) {
   const hasMcpEntry = Boolean(configuredMcpEntry);
   const configuredMcpCommand = extractMcpEntryCommand(configuredMcpEntry);
   const nodePathInfo = resolveEffectiveNodePathSettings("", process.env, configuredMcpCommand);
+  const invalidToolsEnv = inspectToolsEnvOverride(process.env);
+  const invalidEnvOverrides = {};
+  if (nodePathInfo.invalidEnvOverride) {
+    invalidEnvOverrides.nodePath = nodePathInfo.invalidEnvOverride;
+  }
+  if (invalidToolsEnv) {
+    invalidEnvOverrides.tools = invalidToolsEnv;
+  }
   const bareNodeMcpHint =
     configuredMcpCommand === "node" && (nodePathInfo.preference || "auto") === "auto";
   const profileCfg = readJsonSafe(getClineFastConfigPath());
@@ -2877,6 +2974,7 @@ async function runDoctor(opts) {
       configuredMcpCommand,
       bareNodeMcpHint,
     },
+    ...(Object.keys(invalidEnvOverrides).length > 0 ? { invalidEnvOverrides } : {}),
     ripgrep: { available: rgAvailable },
     clineCli: { binary: cliBin },
     activeRoot,
@@ -2918,6 +3016,12 @@ async function runDoctor(opts) {
       const compactBadNode = nodePathInfo.invalidEnvOverride.value.replace(/\s+/g, " ").slice(0, 80);
       console.warn(
         `      Warning: ignoring invalid ${nodePathInfo.invalidEnvOverride.key}='${compactBadNode}'.`,
+      );
+    }
+    if (invalidToolsEnv) {
+      const compactBadTools = invalidToolsEnv.value.replace(/\s+/g, " ").slice(0, 80);
+      console.warn(
+        `      Warning: CLINE_FAST_TOOLS="${compactBadTools}" is invalid (expected comma-separated names from: ${ALL_TOOLS.join(", ")}); unset or fix it before launching the host MCP server.`,
       );
     }
     if (bareNodeMcpHint) {
@@ -3072,10 +3176,12 @@ function isDirectExecution() {
 }
 
 export {
+  assertNoSymlinkUnderRoot,
   assertValidExplicitNodePath,
   buildMcpServerEntry,
   getDefaultBinShimDirs,
   inspectBinShim,
+  inspectToolsEnvOverride,
   isInsideNodeModules,
   isPowerShellExecutionPolicyPermissive,
   parseNodePathPreference,

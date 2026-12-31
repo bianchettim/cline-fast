@@ -27,6 +27,7 @@ import {
   runPluginUpdate,
   shouldTriggerBackgroundCheck,
   skipUpdateVersion,
+  syncRuntimeFilesAtomically,
   UPDATER_RUNTIME_FILES,
   verifyStagedChecksums,
 } from "../src/utils/updater-core.js";
@@ -483,5 +484,58 @@ describe("cline-fast updater", () => {
     const badSkipCli = spawnSync(process.execPath, [updBin, "--skip-version", "--force"], { encoding: "utf8" });
     assert.notEqual(badSkipCli.status, 0);
     assert.match(badSkipCli.stderr, /Missing value after --skip-version/);
+  });
+
+  it("refuses unmanaged copied dirs (even on checkOnly) and symlink targets in syncRuntimeFilesAtomically", async () => {
+    const unmanagedRoot = path.join(rootTmp, "unmanaged-dir");
+    await fs.mkdir(unmanagedRoot, { recursive: true });
+    const envBase = {
+      HOME: path.join(rootTmp, "unmanaged-home"),
+      CLINE_FAST_CACHE_DIR: path.join(rootTmp, "unmanaged-cache"),
+    };
+
+    const missingManifest = await runPluginUpdate({
+      pluginDir: unmanagedRoot,
+      checkOnly: true,
+      env: envBase,
+    });
+    assert.equal(missingManifest.status, "error");
+    assert.match(missingManifest.message, /unmanaged directory/i);
+
+    await fs.writeFile(
+      path.join(unmanagedRoot, "package.json"),
+      JSON.stringify({ name: "other-pkg", version: "9.9.9" }),
+      "utf8",
+    );
+    const foreignManifest = await runPluginUpdate({
+      pluginDir: unmanagedRoot,
+      checkOnly: true,
+      env: envBase,
+    });
+    assert.equal(foreignManifest.status, "error");
+    assert.match(foreignManifest.message, /does not belong to cline-fast/i);
+
+    const symSrc = path.join(rootTmp, "sym-src");
+    const symDst = path.join(rootTmp, "sym-dst");
+    await seedPluginTree(symSrc, "0.4.1");
+    await fs.mkdir(symDst, { recursive: true });
+    const realOutside = path.join(rootTmp, "outside.json");
+    await fs.writeFile(realOutside, "{}", "utf8");
+    const symPkg = path.join(symDst, "package.json");
+    try {
+      await fs.symlink(realOutside, symPkg, "file");
+    } catch {
+      return;
+    }
+    await assert.rejects(
+      () => syncRuntimeFilesAtomically(symSrc, symDst),
+      /symbolic link/i,
+    );
+    const linkDir = path.join(rootTmp, "sym-dst-link");
+    await fs.symlink(symDst, linkDir, "dir");
+    await assert.rejects(
+      () => syncRuntimeFilesAtomically(symSrc, linkDir),
+      /symbolic link/i,
+    );
   });
 });

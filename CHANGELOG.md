@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.4.1
+
+Includes fixed-30s `run_commands` timeout routing (`>25s` commands routed to `run_checks`) plus `agy-fast` v0.4.1 security, stability, diagnostic, and outliner upgrades:
+
+- **Long-Running Command Routing (`cline-compat.ts`, `rules-template.ts`, `rules/cline-fast.md`)**:
+  - Routed single commands expected to run `>25s` to `run_checks` and explicitly documented that Cline Desktop's built-in `run_commands` has a fixed `30s` timeout and ignores `timeoutSec`.
+- **Security, Case-Insensitive FS, Snapshot Determinism & Diagnostics**:
+  - Hardened `updater-core.ts` to refuse unmanaged copied plugin directories (missing `package.json` or non-`cline-fast` manifest, even on `--check` and foreign higher-version manifests), refuse symlink roots/targets under `syncRuntimeFilesAtomically`, and pass `-c core.symlinks=false` on updater `git clone`.
+  - Added matching `assertNoSymlinkUnderRoot` guards to `scripts/install.mjs` `copyRuntimeFilesAtomically`, plus `-PathType Leaf` and non-zero missing-`node` exit hardening in Windows `.ps1` bin shims (`renderWindowsPs1Shim`).
+  - Stripped `CLINE_FAST_TOOLS` / profile env vars case-insensitively on Windows in `verifyMcpServerLive` (matching `updater-core.ts`) and surfaced invalid `CLINE_FAST_TOOLS` warnings in `doctor` and `config` (text + `--json`).
+  - Deduplicated `apply_edits` target keys case-insensitively on `win32`/`darwin` so case-only duplicate `create` paths are rejected cleanly; updated `path-suggest.ts` to fail closed on non-`ENOENT` ancestor errors and normalize/dedupe candidates on case-insensitive filesystems.
+  - Replaced all 6 `.localeCompare()` sorts in `src/utils/snapshot.ts` with UTF-16 code-unit comparison (`compareCodeUnits`) so locale settings never perturb the static KV-cache snapshot prefix.
+- **Outliners, Shorthand & `batch_search` Language Support**:
+  - Added `src/tools/outliners/objc-lua-make.ts` for **Objective-C** (`.m`/`.mm` and ObjC `.h` header auto-detection, lightweight generic categories, `@implementation`/`@protocol` container slicing, `#-[::]` shorthand splitting in `symbol-shorthand.ts`), **Lua** (`.lua`), and **Makefiles** (`Makefile`, `GNUmakefile`, `Makefile.*`, `*.mk`, `*.mak`, double-colon rules, `::=`/`:::=`, `define` blocks, ignoring `include`/`vpath`).
+  - Upgraded `src/tools/outliners/c-like.ts` with multi-line return-type headers (`static void\nfoo(...)`), C++ template specializations, C++20 `requires` clauses, multi-arg template return types, and `struct`/`union` variable declaration guards (`isCppTypeDefinitionLine`).
+  - Added `batch_search` `fileType` filters for `objc`, `objcpp`, `lua`, `make`, and `makefile`.
+
 ## v0.4.0
 
 Ported `agy-fast` v0.4.0 search, caching, snapshot, installer, security, and benchmark upgrades tailored for Cline Desktop, Cline CLI, ClineCore native plugins, and local Ollama workflows:

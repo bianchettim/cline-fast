@@ -31,7 +31,7 @@ import {
   type ToolProfileName,
 } from "./utils/profile.js";
 
-const SERVER_VERSION = "0.4.0";
+const SERVER_VERSION = "0.4.1";
 const DEFAULT_PLUGIN_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "..",

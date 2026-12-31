@@ -667,7 +667,9 @@ describe("installer --bin-shim", () => {
 
     const pinnedPs1 = helpers.renderWindowsPs1Shim(cjkTarget, nodeExe);
     assert.match(pinnedPs1, /\$nodeBin = 'C:\\Program Files\\nodejs\\node\.exe'/);
-    assert.match(pinnedPs1, /Test-Path -LiteralPath \$nodeBin/);
+    assert.match(pinnedPs1, /Test-Path -LiteralPath \$nodeBin -PathType Leaf/);
+    assert.match(pinnedPs1, /\$global:LASTEXITCODE = \$null/);
+    assert.match(pinnedPs1, /if \(\$null -eq \$global:LASTEXITCODE\) \{ exit 1 \}/);
     assert.deepEqual(helpers.parseShimWrapper(pinnedPs1), {
       hasMarker: true,
       targetPath: cjkTarget,

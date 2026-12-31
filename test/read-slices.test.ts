@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { extractSymbols, runQuickOutline, runReadSlices } from "../src/tools/read-slices.js";
+import { splitSymbolShorthandSpec } from "../src/utils/symbol-shorthand.js";
 
 describe("read_slices", () => {
   let tmpDir: string;
@@ -1671,6 +1672,98 @@ describe("read_slices", () => {
         symbols: ["mod.ts::o'brien_missing", "mod.ts::greet"],
       });
       assert.equal(mixedSym.allSectionsFailed, false);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("extracts Objective-C, Lua, Makefile, and upgraded C/C++ symbols plus #-[::] shorthand", async () => {
+    assert.deepEqual(splitSymbolShorthandSpec("Foo.m#-[Foo::bar]"), {
+      filePath: "Foo.m",
+      namesPart: "-[Foo::bar]",
+    });
+
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cline-fast-v041-out-"));
+    try {
+      const objcHeader = [
+        "@protocol MyProto <NSObject>",
+        "- (void)ping;",
+        "@end",
+        "",
+        "@interface MyWidget (Helpers) <MyProto>",
+        "- (void)render:(id)ctx;",
+        "@end",
+        "",
+        "@implementation MyWidget",
+        "- (void)render:(id)ctx {",
+        "  return;",
+        "}",
+        "@end",
+        "",
+      ].join("\n");
+      const objcPath = path.join(dir, "MyWidget.h");
+      await fs.writeFile(objcPath, objcHeader, "utf8");
+      const objcSyms = extractSymbols(objcPath, objcHeader);
+      assert.ok(objcSyms.some((s) => s.kind === "protocol" && s.name === "MyProto"));
+      assert.ok(objcSyms.some((s) => s.kind === "implementation" && s.name === "MyWidget"));
+
+      const implSlice = await runReadSlices({
+        cwd: dir,
+        symbols: ["MyWidget.h::MyWidget.-[render:]"],
+      });
+      assert.equal(implSlice.isError, false);
+      assert.match(implSlice.text, /render:\(id\)ctx/);
+
+      const luaSrc = [
+        "--[[",
+        "function ignored_in_comment() end",
+        "]]",
+        "local function helper(x)",
+        "  return x + 1",
+        "end",
+        "function Widget:draw()",
+        "  return helper(1)",
+        "end",
+        "",
+      ].join("\n");
+      const luaSyms = extractSymbols(path.join(dir, "mod.lua"), luaSrc);
+      assert.ok(luaSyms.some((s) => s.name === "helper"));
+      assert.ok(luaSyms.some((s) => s.name === "Widget:draw"));
+      assert.ok(!luaSyms.some((s) => s.name === "ignored_in_comment"));
+
+      const makeSrc = [
+        "CC ::= gcc",
+        "include extra.mk",
+        "vpath %.c src",
+        "define RUN_GEN",
+        "\techo gen",
+        "endef",
+        "build::",
+        "\t$(CC) -o app main.c",
+        "",
+      ].join("\n");
+      const makeSyms = extractSymbols(path.join(dir, "Makefile"), makeSrc);
+      assert.ok(!makeSyms.some((s) => s.name === "CC"));
+      assert.ok(makeSyms.some((s) => s.kind === "macro" && s.name === "RUN_GEN"));
+      assert.ok(makeSyms.some((s) => s.kind === "target" && s.name === "build"));
+      assert.ok(!makeSyms.some((s) => s.name === "include" || s.name === "vpath"));
+
+      const cppSrc = [
+        "struct config cfg = {0};",
+        "template <typename T>",
+        "struct Serializer<std::vector<T>> {",
+        "  int size() requires true { return 1; }",
+        "};",
+        "static void",
+        "do_work(int x) {",
+        "  (void)x;",
+        "}",
+        "",
+      ].join("\n");
+      const cppSyms = extractSymbols(path.join(dir, "svc.cpp"), cppSrc);
+      assert.ok(!cppSyms.some((s) => s.kind === "struct" && s.name === "config"));
+      assert.ok(cppSyms.some((s) => s.kind === "struct" && s.name === "Serializer"));
+      assert.ok(cppSyms.some((s) => s.kind === "function" && s.name === "do_work"));
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }

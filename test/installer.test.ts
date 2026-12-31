@@ -200,4 +200,48 @@ describe("cline-fast installer, config, doctor, and uninstall", () => {
     assert.equal(parsedReset.updaterConfig.spill, undefined);
     assert.equal(parsedReset.updaterConfig.nodePath, undefined);
   });
+
+  it("warns on invalid CLINE_FAST_TOOLS in config and doctor while keeping MCP smoke passing, and rejects symlink targets", async () => {
+    const badEnv = { ...baseEnv, CLINE_FAST_TOOLS: "not_a_real_tool" };
+    const cfgTxt = runInstaller(["config"], badEnv);
+    assert.equal(cfgTxt.status, 0, cfgTxt.stderr);
+    assert.match(cfgTxt.stderr, /CLINE_FAST_TOOLS="not_a_real_tool" is invalid/);
+
+    const cfgJson = runInstaller(["config", "--json"], badEnv);
+    assert.equal(cfgJson.status, 0, cfgJson.stderr);
+    const parsedCfg = JSON.parse(cfgJson.stdout);
+    assert.equal(parsedCfg.invalidEnvOverrides.tools.value, "not_a_real_tool");
+
+    const docTxt = runInstaller(["doctor"], badEnv);
+    assert.equal(docTxt.status, 1, docTxt.stderr);
+    assert.match(docTxt.stderr, /CLINE_FAST_TOOLS="not_a_real_tool" is invalid/);
+
+    const docJson = runInstaller(["doctor", "--json"], badEnv);
+    assert.equal(docJson.status, 1, docJson.stderr);
+    const parsedDoc = JSON.parse(docJson.stdout);
+    assert.equal(parsedDoc.ok, false);
+    assert.equal(parsedDoc.pluginCheck.ok, false);
+    assert.match(parsedDoc.pluginCheck.error, /CLINE_FAST_TOOLS/);
+    assert.equal(parsedDoc.mcpCheck.ok, true);
+    assert.equal(parsedDoc.invalidEnvOverrides.tools.value, "not_a_real_tool");
+
+    const { pathToFileURL } = await import("node:url");
+    const installUrl = pathToFileURL(path.resolve(process.cwd(), "scripts", "install.mjs")).href;
+    const { assertNoSymlinkUnderRoot } = (await import(installUrl)) as {
+      assertNoSymlinkUnderRoot: (rootDir: string, targetPath: string) => Promise<void>;
+    };
+    const symRoot = path.join(tmpRoot, "sym-root");
+    const outsideDir = path.join(tmpRoot, "outside-dir");
+    await fs.mkdir(symRoot, { recursive: true });
+    await fs.mkdir(outsideDir, { recursive: true });
+    try {
+      await fs.symlink(outsideDir, path.join(symRoot, "dist"), "dir");
+    } catch {
+      return;
+    }
+    await assert.rejects(
+      () => assertNoSymlinkUnderRoot(symRoot, path.join(symRoot, "dist", "mcp-server.mjs")),
+      /symbolic link/i,
+    );
+  });
 });

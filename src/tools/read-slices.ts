@@ -991,6 +991,8 @@ export async function runReadSlices(
     "mod",
     "namespace",
     "module",
+    "implementation",
+    "protocol",
   ]);
 
   // Resolve and read requested symbol bodies concurrently
